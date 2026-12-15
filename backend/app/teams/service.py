@@ -728,6 +728,27 @@ def member_concurrency(team: Team) -> int:
         return DEFAULT_MEMBER_CONCURRENCY
 
 
+DEFAULT_MAX_REWORK_ROUNDS = 2
+
+
+def team_run_review_enabled(team: Team) -> bool:
+    """TL 规划的 team_run 任务是否逐任务经 TL 验收:默认关闭(成员完成即 done)。"""
+    config = team.config_json if isinstance(team.config_json, dict) else {}
+    value = config.get("team_run_review", False)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return value is True
+
+
+def max_rework_rounds(team: Team) -> int:
+    """单个任务被 TL 判返工的次数上限:默认 2,达到上限后再判返工改为升级给人;非法配置回退默认。"""
+    config = team.config_json if isinstance(team.config_json, dict) else {}
+    try:
+        return max(0, int(config.get("max_rework_rounds", DEFAULT_MAX_REWORK_ROUNDS)))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_REWORK_ROUNDS
+
+
 BID_CANDIDATE_LIMIT = 3
 # 竞标总轮数:round 1 = 陈述,round 2..N = 反驳;默认 3(1 陈述 + 2 反驳)。
 # 0/1 均表示关闭辩论,陈述后直接由 TL 裁决(兼容旧配置读取)。

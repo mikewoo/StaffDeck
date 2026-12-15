@@ -51,10 +51,12 @@ from app.teams.service import (
     add_member,
     apply_task_transition,
     create_team,
+    max_rework_rounds,
     parse_tl_review,
     parse_tl_task_assignments,
     set_leader,
     task_activation_state,
+    team_run_review_enabled,
 )
 from app.teams.wakeup import (
     claim_wake_event,
@@ -989,6 +991,221 @@ def test_planner_member_completion_skips_review_and_enqueues_one_synthesis(
                 select(TeamWakeEvent).where(TeamWakeEvent.trigger_type == "team_synthesis")
             ).all()
         ) == 1
+
+
+def _seed_team_run_task(db: Session, team: Team, *, status: str = "pending") -> tuple[TeamRun, TeamTask]:
+    """建一个 TL 规划的 team_run 及其单个成员任务(含 TL 会话与进度消息)。"""
+    tl_session = ChatSession(
+        id="session-review-tl",
+        tenant_id=team.tenant_id,
+        user_id="user_admin",
+        agent_id="agent_tl",
+        team_id=team.id,
+        title=f"团队 {team.name} · TL 对话",
+    )
+    run = TeamRun(
+        id="team-run-review",
+        team_id=team.id,
+        tenant_id=team.tenant_id,
+        tl_session_id=tl_session.id,
+        source_turn_id="source-turn-review",
+        created_by_user_id="user_admin",
+        status="running",
+    )
+    task = TeamTask(
+        team_id=team.id,
+        tenant_id=team.tenant_id,
+        team_run_id=run.id,
+        source_turn_id=run.source_turn_id,
+        title="实现登录接口",
+        status=status,
+        created_by_user_id="user_admin",
+        created_by_tl=True,
+        assignee_agent_id="agent_worker",
+    )
+    progress_message = Message(
+        id="message-team-review-progress",
+        tenant_id=team.tenant_id,
+        session_id=tl_session.id,
+        role="assistant",
+        content="已完成 1 个团队任务的拆分与派发。",
+        metadata_json={
+            "team_run_id": run.id,
+            "team_progress": {
+                "phase": "collecting",
+                "completed_tasks": 0,
+                "total_tasks": 1,
+                "status_text": "正在等待成员回复",
+            },
+        },
+    )
+    db.add(tl_session)
+    db.add(run)
+    db.add(task)
+    db.add(progress_message)
+    db.commit()
+    db.refresh(task)
+    return run, task
+
+
+def _enable_team_run_review(db: Session, team: Team, **extra: object) -> None:
+    team.config_json = {**(team.config_json or {}), "team_run_review": True, **extra}
+    db.add(team)
+    db.commit()
+
+
+def _wakes(db: Session, trigger_type: str) -> list[TeamWakeEvent]:
+    return list(
+        db.exec(select(TeamWakeEvent).where(TeamWakeEvent.trigger_type == trigger_type)).all()
+    )
+
+
+def test_team_run_review_config_parsing() -> None:
+    def team_with(config: object) -> Team:
+        return Team(tenant_id="tenant_demo", name="t", owner_user_id="u", config_json=config)
+
+    assert team_run_review_enabled(team_with({})) is False
+    assert team_run_review_enabled(team_with(None)) is False
+    assert team_run_review_enabled(team_with({"team_run_review": True})) is True
+    assert team_run_review_enabled(team_with({"team_run_review": "on"})) is True
+    assert team_run_review_enabled(team_with({"team_run_review": "false"})) is False
+    assert team_run_review_enabled(team_with({"team_run_review": 1})) is False
+    assert max_rework_rounds(team_with({})) == 2
+    assert max_rework_rounds(team_with({"max_rework_rounds": "3"})) == 3
+    assert max_rework_rounds(team_with({"max_rework_rounds": -1})) == 0
+    assert max_rework_rounds(team_with({"max_rework_rounds": "abc"})) == 2
+
+
+def test_team_run_review_routes_member_completion_through_tl_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_team_run_review(db, team)
+        run, task = _seed_team_run_task(db, team)
+        wake = enqueue_wake_event(
+            db,
+            team=team,
+            target_agent_id="agent_worker",
+            trigger_type="task_assigned",
+            payload={"task_id": task.id, "team_run_id": run.id},
+        )
+        db.commit()
+        started = _stub_start_wakeup(monkeypatch)
+        monkeypatch.setattr(wakeup, "run_agent_turn", lambda *args, **kwargs: "登录接口已实现")
+        monkeypatch.setattr(wakeup, "_team_harness_outcome", lambda *args, **kwargs: "completed")
+
+        assert claim_wake_event(db, wake.id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, wake.id))
+
+        # 开启验收后成员完成只进 review,交给 TL,不提前汇总
+        db.refresh(task)
+        db.refresh(run)
+        assert task.status == "review"
+        assert run.status == "running"
+        report_wakes = _wakes(db, "task_report")
+        assert len(report_wakes) == 1
+        assert report_wakes[0].target_agent_id == "agent_tl"
+        assert _wakes(db, "team_synthesis") == []
+        assert started == [report_wakes[0].id]
+
+        approve = '```json\n{"team_review": {"verdict": "approve", "comment": "符合要求"}}\n```'
+        monkeypatch.setattr(wakeup, "run_agent_turn", lambda *args, **kwargs: approve)
+        assert claim_wake_event(db, report_wakes[0].id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, report_wakes[0].id))
+
+        # TL 通过后任务 done,run 进入汇总且只汇总一次
+        db.refresh(task)
+        db.refresh(run)
+        assert task.status == "done"
+        assert task.review_json["verdict"] == "approve"
+        assert run.status == "synthesizing"
+        synthesis_wakes = _wakes(db, "team_synthesis")
+        assert len(synthesis_wakes) == 1
+        assert started == [report_wakes[0].id, synthesis_wakes[0].id]
+
+
+def test_team_run_review_rework_keeps_run_collecting(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_team_run_review(db, team)
+        run, task = _seed_team_run_task(db, team, status="review")
+        task.report_json = {"summary": "报告", "full_reply": "报告全文"}
+        db.add(task)
+        wake = enqueue_wake_event(
+            db, team=team, target_agent_id="agent_tl",
+            trigger_type="task_report", payload={"task_id": task.id},
+        )
+        db.commit()
+        started = _stub_start_wakeup(monkeypatch)
+        rework = '```json\n{"team_review": {"verdict": "rework", "comment": "缺少单测"}}\n```'
+        monkeypatch.setattr(wakeup, "run_agent_turn", lambda *args, **kwargs: rework)
+
+        assert claim_wake_event(db, wake.id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, wake.id))
+
+        db.refresh(task)
+        db.refresh(run)
+        assert task.status == "rework"
+        assert run.status == "running"
+        rework_wakes = _wakes(db, "task_rework")
+        assert len(rework_wakes) == 1
+        assert rework_wakes[0].target_agent_id == "agent_worker"
+        assert started == [rework_wakes[0].id]
+        assert _wakes(db, "team_synthesis") == []
+
+
+def test_tl_rework_beyond_limit_escalates_and_unblocks_synthesis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_team_run_review(db, team, max_rework_rounds=2)
+        run, task = _seed_team_run_task(db, team, status="review")
+        task.report_json = {"summary": "报告", "full_reply": "报告全文"}
+        db.add(task)
+        for _ in range(2):
+            db.add(
+                TeamTaskEvent(
+                    task_id=task.id,
+                    team_id=team.id,
+                    actor_type="agent",
+                    actor_id="agent_tl",
+                    event_type="tl_review_rework",
+                )
+            )
+        wake = enqueue_wake_event(
+            db, team=team, target_agent_id="agent_tl",
+            trigger_type="task_report", payload={"task_id": task.id},
+        )
+        db.commit()
+        started = _stub_start_wakeup(monkeypatch)
+        rework = '```json\n{"team_review": {"verdict": "rework", "comment": "还是不行"}}\n```'
+        monkeypatch.setattr(wakeup, "run_agent_turn", lambda *args, **kwargs: rework)
+
+        assert claim_wake_event(db, wake.id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, wake.id))
+
+        # 第 3 次返工超过上限:升级给人,不再唤醒成员,run 的汇总不再被卡住
+        db.refresh(task)
+        db.refresh(run)
+        assert task.status == "escalated"
+        assert task.review_json["verdict"] == "escalate"
+        assert task.review_json["comment"] == "还是不行"
+        assert task.review_json["rework_limit_reached"] is True
+        assert _wakes(db, "task_rework") == []
+        escalate_event = db.exec(
+            select(TeamTaskEvent).where(
+                TeamTaskEvent.task_id == task.id,
+                TeamTaskEvent.event_type == "tl_review_escalate",
+            )
+        ).one()
+        assert escalate_event.payload_json["reason"] == "返工次数超限"
+        assert escalate_event.payload_json["max_rework_rounds"] == 2
+        assert run.status == "synthesizing"
+        synthesis_wakes = _wakes(db, "team_synthesis")
+        assert len(synthesis_wakes) == 1
+        assert started == [synthesis_wakes[0].id]
 
 
 def test_team_synthesis_publishes_final_answer_on_original_tl_session(
