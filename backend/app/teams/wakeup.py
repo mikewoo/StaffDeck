@@ -46,6 +46,7 @@ from app.teams.service import (
     candidate_hp,
     get_team_leader,
     list_team_members,
+    max_rework_rounds,
     member_concurrency,
     open_tasks_summary,
     parse_bid,
@@ -57,6 +58,7 @@ from app.teams.service import (
     record_task_event,
     select_bid_candidates,
     team_roster_lines,
+    team_run_review_enabled,
     task_activation_state,
     write_blackboard_entries,
 )
@@ -1093,7 +1095,8 @@ def _execute_member_task(db: Session, event: TeamWakeEvent, team: Team, agent: S
                 break
     if suggestions:
         task.report_json["blackboard_suggestions"] = suggestions
-    if task.team_run_id:
+    if task.team_run_id and not team_run_review_enabled(team):
+        # 未开启 team_run 逐任务验收:成员完成即 done,由 TL 汇总统一出最终回答
         apply_task_transition(
             db,
             task,
@@ -1514,6 +1517,18 @@ def _execute_team_synthesis(
     db.commit()
 
 
+def _task_rework_count(db: Session, task_id: str) -> int:
+    """该任务已被 TL 判返工的次数(按 tl_review_rework 审计事件计)。"""
+    return len(
+        db.exec(
+            select(TeamTaskEvent.id).where(
+                TeamTaskEvent.task_id == task_id,
+                TeamTaskEvent.event_type == "tl_review_rework",
+            )
+        ).all()
+    )
+
+
 def _execute_tl_review(db: Session, event: TeamWakeEvent, team: Team, agent: StaffProfile) -> None:
     task_id = str(event.payload_json.get("task_id") or "")
     task = db.get(TeamTask, task_id)
@@ -1616,6 +1631,12 @@ def _execute_tl_review(db: Session, event: TeamWakeEvent, team: Team, agent: Sta
         )
         db.commit()
         return
+    transition_payload: dict[str, object] = {"comment": verdict["comment"], "wake_event_id": event.id}
+    rework_limit = max_rework_rounds(team)
+    if verdict["verdict"] == "rework" and _task_rework_count(db, task.id) >= rework_limit:
+        # 返工次数已达上限:不再退回成员,升级给人裁决,避免 TL 与成员无限循环
+        verdict = {**verdict, "verdict": "escalate"}
+        transition_payload.update({"reason": "返工次数超限", "max_rework_rounds": rework_limit})
     target = VERDICT_TARGET_STATUS[verdict["verdict"]]
     task.review_json = {
         "verdict": verdict["verdict"],
@@ -1623,6 +1644,8 @@ def _execute_tl_review(db: Session, event: TeamWakeEvent, team: Team, agent: Sta
         "raw_reply": reply,
         "reviewed_at": utc_now().isoformat(),
     }
+    if "reason" in transition_payload:
+        task.review_json["rework_limit_reached"] = True
     apply_task_transition(
         db,
         task,
@@ -1630,7 +1653,7 @@ def _execute_tl_review(db: Session, event: TeamWakeEvent, team: Team, agent: Sta
         actor_type="agent",
         actor_id=agent.id,
         event_type=f"tl_review_{verdict['verdict']}",
-        payload={"comment": verdict["comment"], "wake_event_id": event.id},
+        payload=transition_payload,
     )
     # TL 裁决认可的黑板条目并入本次验收落库,零额外唤醒;未认可的建议即视为拒绝
     blackboard_writes = verdict.get("blackboard_writes") or []
