@@ -659,6 +659,38 @@ def test_member_task_message_includes_completed_dependency_outputs() -> None:
         assert "results/policy.md" in message
 
 
+def test_member_task_message_carries_stage_confirmation_comment() -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        source = _make_task(db, team, status="done")
+        source.report_json = {"full_reply": "需求文档已提交。"}
+        source.review_json = {
+            "verdict": "approve",
+            "stage_comment": "设计阶段请明确撇号如何切分",
+        }
+        silent = _make_task(db, team, status="done")
+        silent.report_json = {"full_reply": "术语表已整理。"}
+        silent.review_json = {"verdict": "approve", "stage_comment": "   "}
+        db.add(source)
+        db.add(silent)
+        db.commit()
+        dependent = TeamTask(
+            team_id=team.id,
+            tenant_id=team.tenant_id,
+            title="编写设计文档",
+            status="blocked",
+            assignee_agent_id="agent_worker",
+            depends_on_task_ids_json=[source.id, silent.id],
+        )
+        db.add(dependent)
+        db.commit()
+
+        message = wakeup.build_member_task_message(db, team, dependent, rework=False)
+
+        assert "人工确认意见(请在本任务中落实):设计阶段请明确撇号如何切分" in message
+        assert message.count("人工确认意见") == 1
+
+
 def test_team_progress_message_updates_after_each_member_result() -> None:
     with _test_session() as db:
         team = _seed_team(db)
