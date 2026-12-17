@@ -315,6 +315,13 @@ def build_member_task_message(db: Session, team: Team, task: TeamTask, *, rework
             artifacts = report.get("artifacts")
             if isinstance(artifacts, list) and artifacts:
                 lines.append(f"  交付物:{artifacts}")
+            # 人在阶段关上确认前置产出时写的意见,往往是给下游的要求,必须带给下游成员
+            dependency_review = (
+                dependency.review_json if isinstance(dependency.review_json, dict) else {}
+            )
+            stage_comment = str(dependency_review.get("stage_comment") or "").strip()
+            if stage_comment:
+                lines.append(f"  人工确认意见(请在本任务中落实):{stage_comment}")
     if rework:
         review = dict(task.review_json or {})
         comment = str(review.get("comment") or "").strip()
