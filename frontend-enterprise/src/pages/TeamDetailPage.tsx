@@ -23,6 +23,7 @@ import { api, TENANT_ID } from '../api/client';
 import type { EnterpriseAuthUser } from '../auth';
 import AppHeader from '../components/AppHeader';
 import BiddingArena from '../components/BiddingArena';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import EmployeeAvatar from '../components/EmployeeAvatar';
 import { employeeDisplayName } from '../employee';
 import { EnterpriseRoute } from '../enums/routes';
@@ -33,13 +34,14 @@ import type {
   TeamBlackboardEntryRead,
   TeamEventRead,
   TeamMemberRead,
+  TeamPlanConfirmResponse,
   TeamRead,
   TeamReviewVerdict,
   TeamTaskBidRead,
   TeamTaskRead,
 } from '../types';
 
-import { relativeTimeLabel, teamStatusLabel } from './TeamsPage';
+import { relativeTimeLabel, taskStatusLabel, teamStatusLabel } from './TeamsPage';
 
 const TEAM_EVENT_TYPE_LABELS: Record<string, string> = {
   task_created: '任务创建',
@@ -70,6 +72,14 @@ const TEAM_EVENT_TYPE_LABELS: Record<string, string> = {
   wake_recovered: '恢复中断的任务唤醒',
   member_execution_resumed: '恢复成员执行',
   member_execution_skipped: '跳过重复成员执行',
+  task_plan_confirmed: '计划已确认并派发',
+  task_draft_superseded: '草案被新版取代',
+  task_awaiting_confirmation: '阶段产出待确认',
+  stage_confirmed: '阶段已确认',
+  stage_rework_requested: '阶段退回重做',
+  task_cancelled: '任务已取消',
+  task_dependency_failed: '前置任务未成功',
+  task_dependencies_satisfied: '前置条件已满足',
 };
 
 export function teamEventTypeLabel(eventType: string): string {
@@ -77,16 +87,29 @@ export function teamEventTypeLabel(eventType: string): string {
 }
 
 const TASK_STATUS_COLUMNS: { status: string; label: string }[] = [
+  { status: 'draft', label: '计划草案' },
+  { status: 'blocked', label: '待前置完成' },
   { status: 'bidding', label: '竞标中' },
   { status: 'pending', label: '待认领' },
   { status: 'in_progress', label: '进行中' },
   { status: 'review', label: '待验收' },
-  { status: 'done', label: '已完成' },
+  { status: 'awaiting_confirmation', label: '待阶段确认' },
   { status: 'rework', label: '已退回' },
+  { status: 'done', label: '已完成' },
   { status: 'escalated', label: '已升级' },
+  { status: 'cancelled', label: '已取消' },
 ];
 
 const OVERRIDABLE_STATUSES = new Set(['review', 'escalated']);
+
+const CANCELLABLE_STATUSES = new Set([
+  'draft',
+  'blocked',
+  'pending',
+  'review',
+  'awaiting_confirmation',
+  'rework',
+]);
 
 const AWARD_OVERRIDABLE_STATUSES = new Set(['bidding', 'pending']);
 
@@ -160,6 +183,13 @@ function textField(source: Record<string, unknown> | undefined, key: string): st
   return typeof value === 'string' ? value : '';
 }
 
+function configFlag(value: unknown): boolean {
+  if (typeof value === 'string') {
+    return ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
+  }
+  return value === true;
+}
+
 function parseTags(raw: string): string[] {
   return raw
     .split(/[,，]/)
@@ -187,6 +217,9 @@ export default function TeamDetailPage({
   const [activeTask, setActiveTask] = useState<TeamTaskRead | null>(null);
   const [overrideComment, setOverrideComment] = useState('');
   const [overriding, setOverriding] = useState(false);
+  const [gateComment, setGateComment] = useState('');
+  const [gateBusy, setGateBusy] = useState('');
+  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [boardEntries, setBoardEntries] = useState<TeamBlackboardEntryRead[]>([]);
   const [boardContent, setBoardContent] = useState('');
   const [boardTags, setBoardTags] = useState('');
@@ -200,6 +233,7 @@ export default function TeamDetailPage({
   const [newTaskDescription, setNewTaskDescription] = useState('');
   const [newTaskPriority, setNewTaskPriority] = useState('medium');
   const [newTaskAssignee, setNewTaskAssignee] = useState(POOL_ASSIGNEE_VALUE);
+  const [newTaskDependencies, setNewTaskDependencies] = useState<string[]>([]);
   const [creatingTask, setCreatingTask] = useState(false);
   const [awardAgentId, setAwardAgentId] = useState('');
   const [awardComment, setAwardComment] = useState('');
@@ -208,6 +242,9 @@ export default function TeamDetailPage({
   const [configConcurrency, setConfigConcurrency] = useState('1');
   const [configTaskTimeout, setConfigTaskTimeout] = useState('30');
   const [configBidRounds, setConfigBidRounds] = useState('1');
+  const [configPlanApproval, setConfigPlanApproval] = useState(false);
+  const [configStageConfirmation, setConfigStageConfirmation] = useState(false);
+  const [configTeamRunReview, setConfigTeamRunReview] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [startingChat, setStartingChat] = useState(false);
   const [teamLogOpen, setTeamLogOpen] = useState(false);
@@ -339,6 +376,9 @@ export default function TeamDetailPage({
     setConfigConcurrency(String(config.member_concurrency ?? 1));
     setConfigTaskTimeout(String(config.task_timeout_minutes ?? 30));
     setConfigBidRounds(String(config.bid_rebuttal_rounds ?? 1));
+    setConfigPlanApproval(configFlag(config.plan_approval));
+    setConfigStageConfirmation(configFlag(config.stage_confirmation));
+    setConfigTeamRunReview(configFlag(config.team_run_review));
   }, [team]);
 
   const taskParam = searchParams.get('task');
@@ -430,6 +470,7 @@ export default function TeamDetailPage({
         description: newTaskDescription.trim() || undefined,
         priority: newTaskPriority,
         assignee_agent_id: newTaskAssignee === POOL_ASSIGNEE_VALUE ? undefined : newTaskAssignee,
+        depends_on_task_ids: newTaskDependencies,
       });
       notify.success('任务已创建');
       setTaskDialogOpen(false);
@@ -437,6 +478,7 @@ export default function TeamDetailPage({
       setNewTaskDescription('');
       setNewTaskPriority('medium');
       setNewTaskAssignee(POOL_ASSIGNEE_VALUE);
+      setNewTaskDependencies([]);
       await loadTasks();
     } catch (error) {
       notify.error(error instanceof Error ? error.message : '创建任务失败');
@@ -661,6 +703,9 @@ export default function TeamDetailPage({
           member_concurrency: concurrency,
           task_timeout_minutes: timeoutMinutes,
           bid_rebuttal_rounds: rebuttalRounds,
+          plan_approval: configPlanApproval,
+          stage_confirmation: configStageConfirmation,
+          team_run_review: configTeamRunReview,
         },
       });
       notify.success('团队设置已保存');
@@ -675,6 +720,8 @@ export default function TeamDetailPage({
   async function openTask(task: TeamTaskRead) {
     setActiveTask(task);
     setOverrideComment('');
+    setGateComment('');
+    setCancelConfirmOpen(false);
     setAwardAgentId('');
     setAwardComment('');
     try {
@@ -736,6 +783,102 @@ export default function TeamDetailPage({
       setOverriding(false);
     }
   }
+
+  async function confirmPlan(runId: string) {
+    if (gateBusy) return;
+    setGateBusy(`plan:${runId}`);
+    try {
+      await api.post<TeamPlanConfirmResponse>(
+        `/api/enterprise/teams/${teamId}/runs/${runId}/confirm-plan`,
+        { tenant_id: TENANT_ID },
+      );
+      notify.success('计划已确认，任务开始派发');
+      setActiveTask(null);
+      await Promise.all([loadTasks(), loadEvents()]);
+    } catch (error) {
+      notify.error(error instanceof Error ? error.message : '确认计划失败');
+    } finally {
+      setGateBusy('');
+    }
+  }
+
+  async function confirmStage(task: TeamTaskRead) {
+    if (gateBusy) return;
+    setGateBusy(`stage:${task.id}`);
+    try {
+      await api.post<TeamTaskRead>(
+        `/api/enterprise/teams/${teamId}/tasks/${task.id}/confirm-stage`,
+        { tenant_id: TENANT_ID, comment: gateComment.trim() || undefined },
+      );
+      notify.success('阶段产出已确认，任务完成');
+      setActiveTask(null);
+      await Promise.all([loadTasks(), loadEvents()]);
+    } catch (error) {
+      notify.error(error instanceof Error ? error.message : '确认阶段失败');
+    } finally {
+      setGateBusy('');
+    }
+  }
+
+  async function requestStageRework(task: TeamTaskRead) {
+    if (gateBusy) return;
+    const comment = gateComment.trim();
+    if (!comment) {
+      notify.error('请填写具体的修改意见后再退回重做');
+      return;
+    }
+    setGateBusy(`rework:${task.id}`);
+    try {
+      await api.post<TeamTaskRead>(
+        `/api/enterprise/teams/${teamId}/tasks/${task.id}/stage-rework`,
+        { tenant_id: TENANT_ID, comment },
+      );
+      notify.success('已退回成员重做');
+      setActiveTask(null);
+      await Promise.all([loadTasks(), loadEvents()]);
+    } catch (error) {
+      notify.error(error instanceof Error ? error.message : '退回重做失败');
+    } finally {
+      setGateBusy('');
+    }
+  }
+
+  async function cancelTask(task: TeamTaskRead) {
+    if (gateBusy) return;
+    setGateBusy(`cancel:${task.id}`);
+    try {
+      await api.post<TeamTaskRead>(
+        `/api/enterprise/teams/${teamId}/tasks/${task.id}/cancel`,
+        { tenant_id: TENANT_ID, reason: gateComment.trim() || undefined },
+      );
+      notify.success('任务已取消');
+      setCancelConfirmOpen(false);
+      setActiveTask(null);
+      await Promise.all([loadTasks(), loadEvents()]);
+    } catch (error) {
+      notify.error(error instanceof Error ? error.message : '取消任务失败');
+    } finally {
+      setGateBusy('');
+    }
+  }
+
+  const draftPlanGroups = useMemo(() => {
+    const groups = new Map<string, TeamTaskRead[]>();
+    tasks
+      .filter((task) => task.status === 'draft' && task.team_run_id)
+      .forEach((task) => {
+        const runId = task.team_run_id as string;
+        const bucket = groups.get(runId) || [];
+        bucket.push(task);
+        groups.set(runId, bucket);
+      });
+    return [...groups.entries()];
+  }, [tasks]);
+
+  const dependencyCandidates = useMemo(
+    () => tasks.filter((task) => task.status !== 'cancelled'),
+    [tasks],
+  );
 
   const tasksByStatus = useMemo(() => {
     const grouped = new Map<string, TeamTaskRead[]>();
@@ -1074,6 +1217,41 @@ export default function TeamDetailPage({
               />
             </label>
           </div>
+          <div className="mt-[14px] flex flex-wrap gap-x-[20px] gap-y-[10px] text-[13px] text-[#464c5e]">
+            <label className="flex items-center gap-[6px]">
+              <input
+                type="checkbox"
+                checked={configPlanApproval}
+                onChange={(event) => setConfigPlanApproval(event.target.checked)}
+                aria-label="计划需确认后派发"
+                className="size-[15px] accent-[#1a71ff]"
+              />
+              计划需确认后派发
+            </label>
+            <label className="flex items-center gap-[6px]">
+              <input
+                type="checkbox"
+                checked={configTeamRunReview}
+                onChange={(event) => setConfigTeamRunReview(event.target.checked)}
+                aria-label="成员完成后由项目领导验收"
+                className="size-[15px] accent-[#1a71ff]"
+              />
+              成员完成后由项目领导验收
+            </label>
+            <label className="flex items-center gap-[6px]">
+              <input
+                type="checkbox"
+                checked={configStageConfirmation}
+                onChange={(event) => setConfigStageConfirmation(event.target.checked)}
+                aria-label="每个任务完成后等待人工确认"
+                className="size-[15px] accent-[#1a71ff]"
+              />
+              每个任务完成后等待人工确认
+            </label>
+          </div>
+          <p className="mt-[8px] text-[12px] leading-[18px] text-[#858b9c]">
+            {"计划确认：先和项目领导讨论拆分，确认后才派发；阶段确认：任务产出通过验收后仍暂停，由你确认完成或填写意见退回重做。"}
+          </p>
           <div className="mt-[12px] flex justify-end">
             <Button
               type="button"
@@ -1205,7 +1383,34 @@ export default function TeamDetailPage({
             新建任务
           </Button>
         </div>
-        <div className="grid grid-cols-1 gap-[12px] sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-7">
+        {draftPlanGroups.length > 0 && (
+          <div className="mb-[12px] flex flex-col gap-[8px]">
+            {draftPlanGroups.map(([runId, draftTasks]) => (
+              <div
+                key={runId}
+                className="flex flex-wrap items-center gap-[10px] rounded-[12px] border border-[#dbe7ff] bg-[#f5f8ff] px-[14px] py-[10px]"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="text-[13px] font-medium text-[#18181a]">
+                    {`任务拆分草案 · ${draftTasks.length} 项任务待确认`}
+                  </p>
+                  <p className="mt-[2px] truncate text-[12px] text-[#646b7c]">
+                    {draftTasks.map((task) => task.title).join('；')}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  disabled={Boolean(gateBusy)}
+                  onClick={() => void confirmPlan(runId)}
+                  className="h-[32px] rounded-[10px] bg-[#1a71ff] px-[16px] text-[13px] font-normal text-white hover:bg-[#155fda]"
+                >
+                  {gateBusy === `plan:${runId}` ? '确认中…' : '确认计划并派发'}
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="grid grid-cols-1 gap-[12px] sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
           {TASK_STATUS_COLUMNS.map((column) => {
             const columnTasks = tasksByStatus.get(column.status) || [];
             return (
@@ -1358,6 +1563,61 @@ export default function TeamDetailPage({
                 );
               })()}
 
+              {activeTask.status === 'draft' && activeTask.team_run_id && (
+                <section aria-label="计划确认" className="rounded-[12px] border border-[#dbe7ff] bg-[#f5f8ff] p-[12px]">
+                  <h3 className="mb-[4px] text-[13px] font-medium text-[#18181a]">计划草案待确认</h3>
+                  <p className="text-[12px] leading-[19px] text-[#646b7c]">
+                    {"这项任务还没有派发给成员。你可以先到项目领导对话中讨论拆分，确认整版计划后才会统一派发。"}
+                  </p>
+                  <div className="mt-[10px] flex justify-end">
+                    <Button
+                      type="button"
+                      disabled={Boolean(gateBusy)}
+                      onClick={() => void confirmPlan(activeTask.team_run_id as string)}
+                      className="h-[32px] rounded-[10px] bg-[#1a71ff] px-[16px] text-[13px] font-normal text-white hover:bg-[#155fda]"
+                    >
+                      {gateBusy === `plan:${activeTask.team_run_id}` ? '确认中…' : '确认整个计划并派发'}
+                    </Button>
+                  </div>
+                </section>
+              )}
+
+              {activeTask.status === 'awaiting_confirmation' && (
+                <section aria-label="阶段确认" className="rounded-[12px] border border-[#dbe7ff] bg-[#f5f8ff] p-[12px]">
+                  <h3 className="mb-[4px] text-[13px] font-medium text-[#18181a]">阶段产出待你确认</h3>
+                  <p className="text-[12px] leading-[19px] text-[#646b7c]">
+                    {"可以先在项目领导对话中讨论这份产出。确认后任务才会完成，下游任务和最终汇总才会继续；如需修改，请填写意见后退回成员重做。"}
+                  </p>
+                  <Textarea
+                    value={gateComment}
+                    onChange={(event) => setGateComment(event.target.value)}
+                    placeholder="确认备注或具体修改意见（退回时必填）"
+                    aria-label="阶段确认意见"
+                    rows={2}
+                    className="mt-[8px] text-[13px]"
+                  />
+                  <div className="mt-[8px] flex items-center justify-end gap-[8px]">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={Boolean(gateBusy)}
+                      onClick={() => void requestStageRework(activeTask)}
+                      className="h-[32px] rounded-[10px] border-[#e3e7f1] px-[14px] text-[13px] font-normal text-[#464c5e]"
+                    >
+                      {gateBusy === `rework:${activeTask.id}` ? '提交中…' : '退回重做'}
+                    </Button>
+                    <Button
+                      type="button"
+                      disabled={Boolean(gateBusy)}
+                      onClick={() => void confirmStage(activeTask)}
+                      className="h-[32px] rounded-[10px] bg-[#18181a] px-[16px] text-[13px] font-normal text-white hover:bg-[#303030]"
+                    >
+                      {gateBusy === `stage:${activeTask.id}` ? '确认中…' : '确认完成'}
+                    </Button>
+                  </div>
+                </section>
+              )}
+
               {bidRounds.length > 0 && (
                 <section aria-label="竞标竞技场">
                   <h3 className="mb-[4px] text-[13px] font-medium text-[#464c5e]">竞标竞技场</h3>
@@ -1430,6 +1690,19 @@ export default function TeamDetailPage({
                 )}
               </section>
 
+              {CANCELLABLE_STATUSES.has(activeTask.status) && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={Boolean(gateBusy)}
+                    onClick={() => setCancelConfirmOpen(true)}
+                    className="rounded-[8px] px-[10px] py-[5px] text-[12px] text-[#858b9c] transition-colors hover:bg-[#fce7e7] hover:text-[#c0342b] disabled:cursor-not-allowed"
+                  >
+                    取消任务
+                  </button>
+                </div>
+              )}
+
               {OVERRIDABLE_STATUSES.has(activeTask.status) && (
                 <section aria-label="人工改判" className="rounded-[12px] border border-[#eef1f6] p-[12px]">
                   <h3 className="mb-[8px] text-[13px] font-medium text-[#464c5e]">人工改判</h3>
@@ -1475,6 +1748,18 @@ export default function TeamDetailPage({
           )}
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={cancelConfirmOpen}
+        onOpenChange={setCancelConfirmOpen}
+        loading={Boolean(activeTask && gateBusy === `cancel:${activeTask.id}`)}
+        title={`取消任务「${activeTask?.title || ''}」？`}
+        description="取消后该任务不会继续执行；依赖它的后置任务将无法满足成功条件，系统会升级给人处理。"
+        confirmText="取消任务"
+        onConfirm={() => {
+          if (activeTask) void cancelTask(activeTask);
+        }}
+      />
 
       <Dialog open={publicationEntry !== null} onOpenChange={(open) => {
         if (!open && !promotingEntryId) { publicationRequest.current += 1; setPublicationEntry(null); }
@@ -1560,6 +1845,34 @@ export default function TeamDetailPage({
                 ))}
               </SelectContent>
             </Select>
+            {dependencyCandidates.length > 0 && (
+              <div className="rounded-[10px] border border-[#eef1f6] p-[10px]">
+                <p className="text-[12px] font-medium text-[#464c5e]">前置任务（可选）</p>
+                <div className="mt-[6px] flex max-h-[140px] flex-col gap-[6px] overflow-y-auto">
+                  {dependencyCandidates.map((task) => (
+                    <label key={task.id} className="flex items-center gap-[6px] text-[12px] text-[#464c5e]">
+                      <input
+                        type="checkbox"
+                        checked={newTaskDependencies.includes(task.id)}
+                        onChange={(event) => setNewTaskDependencies((current) => (
+                          event.target.checked
+                            ? [...current, task.id]
+                            : current.filter((id) => id !== task.id)
+                        ))}
+                        className="size-[14px] shrink-0 accent-[#1a71ff]"
+                      />
+                      <span className="min-w-0 flex-1 truncate">{task.title}</span>
+                      <span className="shrink-0 text-[11px] text-[#a7adbb]">
+                        {taskStatusLabel(task.status)}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+                <p className="mt-[6px] text-[11px] leading-[17px] text-[#a7adbb]">
+                  {"所选前置任务全部完成后才会派发；前置被取消或未能成功时，本任务会升级处理。"}
+                </p>
+              </div>
+            )}
             <div className="flex items-center justify-end gap-[8px]">
               <Button
                 type="button"

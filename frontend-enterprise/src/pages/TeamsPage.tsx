@@ -32,13 +32,17 @@ export function teamStatusLabel(status: string): string {
 }
 
 export function taskStatusLabel(status: string): string {
+  if (status === 'draft') return '计划草案';
+  if (status === 'blocked') return '待前置完成';
   if (status === 'bidding') return '竞标中';
   if (status === 'pending') return '待认领';
   if (status === 'in_progress') return '进行中';
   if (status === 'review') return '待验收';
+  if (status === 'awaiting_confirmation') return '待阶段确认';
   if (status === 'done') return '已完成';
   if (status === 'rework') return '已退回';
   if (status === 'escalated') return '已升级';
+  if (status === 'cancelled') return '已取消';
   return status;
 }
 
