@@ -20,6 +20,7 @@ from sqlmodel import Session, select
 
 from app.config import get_settings
 from app.db import engine
+from app.git_diff import clip_diff
 from app.db.models import A2ATaskEvent, A2ATaskRun, utc_now
 
 
@@ -669,10 +670,9 @@ def _compact_git_result(git_result: dict[str, Any]) -> dict[str, Any]:
         compact["files"] = [str(item) for item in files[:200]]
     diff = str(git_result.get("diff") or "")
     if diff:
-        compact["diff"] = diff[:_GIT_SUMMARY_DIFF_LIMIT]
-        compact["diff_truncated"] = bool(
-            len(diff) > _GIT_SUMMARY_DIFF_LIMIT or git_result.get("diff_truncated")
-        )
+        clipped, truncated = clip_diff(diff, _GIT_SUMMARY_DIFF_LIMIT)
+        compact["diff"] = clipped
+        compact["diff_truncated"] = bool(truncated or git_result.get("diff_truncated"))
     return compact
 
 
@@ -948,15 +948,15 @@ def _commit_worktree(
         for line in _git(workspace, "diff", "--name-only", base_commit, head).stdout.splitlines()
         if line.strip()
     ]
-    diff = _git(workspace, "diff", base_commit, head).stdout
+    diff, diff_truncated = clip_diff(_git(workspace, "diff", base_commit, head).stdout, _GIT_DIFF_LIMIT)
     return {
         **git_info,
         "commit": head,
         "committed": has_changes,
         "files": files,
         "diff_stat": diff_stat,
-        "diff": diff[:_GIT_DIFF_LIMIT],
-        "diff_truncated": len(diff) > _GIT_DIFF_LIMIT,
+        "diff": diff,
+        "diff_truncated": diff_truncated,
     }
 
 
@@ -977,9 +977,9 @@ def _git_summary_text(git_result: dict[str, Any]) -> str:
         lines.extend(["改动统计（相对基线）：", "```", diff_stat, "```"])
     diff = str(git_result.get("diff") or "")
     if diff:
-        clipped = diff[:_GIT_SUMMARY_DIFF_LIMIT]
+        clipped, truncated = clip_diff(diff, _GIT_SUMMARY_DIFF_LIMIT)
         lines.extend(["```diff", clipped.rstrip(), "```"])
-        if len(diff) > len(clipped) or git_result.get("diff_truncated"):
+        if truncated or git_result.get("diff_truncated"):
             lines.append("（diff 已截断，完整改动请查看分支。）")
     return "\n".join(lines)
 

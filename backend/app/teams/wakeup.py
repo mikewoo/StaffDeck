@@ -47,6 +47,7 @@ from app.teams.service import (
     TEAM_RUN_NON_SYNTHESIZABLE_STATUSES,
     TEAM_RUN_SYNTHESIZABLE_STATUSES,
     VERDICT_TARGET_STATUS,
+    agent_has_a2a_tool,
     apply_task_transition,
     bid_rebuttal_rounds,
     blackboard_context_lines,
@@ -333,6 +334,27 @@ def build_member_task_message(db: Session, team: Team, task: TeamTask, *, rework
     return "\n".join(lines)
 
 
+REVIEW_WORKSPACE_FILES_LIMIT = 20
+
+
+def review_workspace_files(report: dict) -> list[str]:
+    """成员报告里 Harness 工作区产出文件的路径(去重保序),供非 git 模式成员的验收核对。"""
+    metadata = report.get("metadata")
+    artifacts = metadata.get("harness_artifacts") if isinstance(metadata, dict) else None
+    if not isinstance(artifacts, list):
+        return []
+    paths: list[str] = []
+    for item in artifacts:
+        if not isinstance(item, dict) or item.get("type") != "workspace_file":
+            continue
+        path = str(item.get("path") or "").strip()
+        if path and path not in paths:
+            paths.append(path)
+        if len(paths) >= REVIEW_WORKSPACE_FILES_LIMIT:
+            break
+    return paths
+
+
 def build_tl_review_message(db: Session, team: Team, task: TeamTask) -> str:
     """TL 验收上下文注入:任务描述 + 成员报告 + 黑板 + 验收输出格式(+ 黑板裁决)。"""
     report = task.report_json if isinstance(task.report_json, dict) else {}
@@ -348,7 +370,17 @@ def build_tl_review_message(db: Session, team: Team, task: TeamTask) -> str:
         lines.extend(blackboard)
     lines.append(f"成员报告:{report_text}")
     # 以结构化 git 结果为准核对代码交付,不依赖成员回复是否转述了改动
-    lines.extend(git_changes_lines(report.get("git")))
+    git = report.get("git")
+    lines.extend(git_changes_lines(git))
+    if not git and not agent_has_a2a_tool(db, team.tenant_id, task.assignee_agent_id):
+        # 没接 Codex 等 A2A 工具的成员无法建分支和提交,写明以免 TL 按 git 交付标准误判返工
+        lines.append(
+            "(该成员未接入 Codex 等 A2A 工具,不在 git 模式下工作,无法创建分支或提交。"
+            "请以报告内容和工作区文件为准验收,不要以缺少分支或提交为由要求返工。)"
+        )
+        workspace_files = review_workspace_files(report)
+        if workspace_files:
+            lines.append("成员工作区产出文件:" + "、".join(workspace_files))
     lines.append(TL_REVIEW_INSTRUCTION)
     suggestions = report.get("blackboard_suggestions")
     if isinstance(suggestions, list) and suggestions:

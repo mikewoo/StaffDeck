@@ -2655,6 +2655,89 @@ def test_tl_review_and_open_tasks_include_git_changes() -> None:
     assert "提交失败:boom" in failed[0]
 
 
+def _workspace_artifact(path: str) -> dict:
+    return {"type": "workspace_file", "path": path, "operation": "workspace_discovery"}
+
+
+def test_tl_review_states_non_git_member_mode() -> None:
+    from app.db.models import AgentResourceBinding, Tool
+
+    no_git_note = "不在 git 模式下工作"
+    with _test_session() as db:
+        team = _seed_team(db)
+        task = _make_task(db, team, status="review")
+        task.report_json = {
+            "summary": "设计文档写好了",
+            "full_reply": "设计文档写好了",
+            "metadata": {
+                "harness_artifacts": [
+                    _workspace_artifact("docs/design.md"),
+                    _workspace_artifact("docs/design.md"),  # 多次返工产生的同路径只列一次
+                    {"type": "citation", "path": "ignored.md"},
+                    _workspace_artifact("docs/notes.md"),
+                ]
+            },
+        }
+        db.add(task)
+        db.commit()
+
+        # 成员没接 A2A 工具:写明非 git 模式,列出工作区文件,不要求分支和提交
+        message = wakeup.build_tl_review_message(db, team, task)
+        assert no_git_note in message
+        assert "不要以缺少分支或提交为由要求返工" in message
+        assert "成员工作区产出文件:docs/design.md、docs/notes.md" in message
+        assert "ignored.md" not in message
+
+        # 绑定的 A2A 工具已停用,仍按非 git 模式处理
+        tool = Tool(
+            tenant_id="tenant_demo",
+            name="codex_cli",
+            tool_type="a2a",
+            method="POST",
+            url="http://codex.local/api/a2a/codex",
+            enabled=False,
+        )
+        db.add(tool)
+        db.commit()
+        db.refresh(tool)
+        binding = AgentResourceBinding(
+            tenant_id="tenant_demo",
+            agent_id="agent_worker",
+            resource_type="tool",
+            resource_id=tool.id,
+        )
+        db.add(binding)
+        db.commit()
+        assert no_git_note in wakeup.build_tl_review_message(db, team, task)
+
+        # 启用后成员处于 git 模式:即使这次没有 git 结果也不加非 git 说明
+        tool.enabled = True
+        db.add(tool)
+        db.commit()
+        message = wakeup.build_tl_review_message(db, team, task)
+        assert no_git_note not in message
+        assert "成员工作区产出文件" not in message
+
+        # 绑定已删除则回到非 git 模式
+        binding.status = "deleted"
+        db.add(binding)
+        db.commit()
+        assert no_git_note in wakeup.build_tl_review_message(db, team, task)
+
+        # 报告带 git 结果时以 git 结果为准,不加非 git 说明
+        task.report_json = {**task.report_json, "git": _git_result()}
+        db.add(task)
+        db.commit()
+        message = wakeup.build_tl_review_message(db, team, task)
+        assert no_git_note not in message
+        assert "分支 staffdeck/sess-1" in message
+
+    assert wakeup.review_workspace_files({}) == []
+    assert wakeup.review_workspace_files({"metadata": {"harness_artifacts": "bad"}}) == []
+    many = {"metadata": {"harness_artifacts": [_workspace_artifact(f"f{i}.md") for i in range(30)]}}
+    assert len(wakeup.review_workspace_files(many)) == wakeup.REVIEW_WORKSPACE_FILES_LIMIT
+
+
 def test_member_report_carries_session_git_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     with _test_session() as db:
         team = _seed_team(db)

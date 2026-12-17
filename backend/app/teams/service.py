@@ -9,8 +9,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from staffdeck_harness.runtime.staff_directory import staff_profile, optional_staff_profile
+from app.git_diff import clip_diff
 from app.db.models import (
     A2ATaskRun,
+    AgentResourceBinding,
     ChatSession,
     Team,
     TeamBlackboardEntry,
@@ -20,6 +22,7 @@ from app.db.models import (
     TeamTaskBid,
     TeamTaskEvent,
     TeamWakeEvent,
+    Tool,
     utc_now,
 )
 from app.session.cleanup import (
@@ -687,10 +690,30 @@ def git_changes_lines(git: Any, *, diff_limit: int = TEAM_GIT_DIFF_CONTEXT_LIMIT
         lines.extend(["改动统计:", "```", diff_stat, "```"])
     diff = str(git.get("diff") or "")
     if diff and diff_limit > 0:
-        lines.extend(["```diff", diff[:diff_limit].rstrip(), "```"])
-        if len(diff) > diff_limit or git.get("diff_truncated"):
+        clipped, truncated = clip_diff(diff, diff_limit)
+        lines.extend(["```diff", clipped.rstrip(), "```"])
+        if truncated or git.get("diff_truncated"):
             lines.append("(diff 已截断,完整改动以分支为准。)")
     return lines
+
+
+def agent_has_a2a_tool(db: Session, tenant_id: str, agent_id: str | None) -> bool:
+    """成员是否绑定了可用的 A2A 工具(如 Codex)。没有的成员只在 Harness 工作区里产出,不会有分支和提交。"""
+    if not agent_id:
+        return False
+    row = db.exec(
+        select(Tool.id)
+        .join(AgentResourceBinding, AgentResourceBinding.resource_id == Tool.id)
+        .where(
+            AgentResourceBinding.tenant_id == tenant_id,
+            AgentResourceBinding.agent_id == agent_id,
+            AgentResourceBinding.resource_type == "tool",
+            AgentResourceBinding.status != "deleted",
+            Tool.tool_type == "a2a",
+            Tool.enabled.is_(True),
+        )
+    ).first()
+    return row is not None
 
 
 def open_tasks_summary(db: Session, team: Team) -> list[str]:
