@@ -1176,14 +1176,17 @@ export type TeamTaskRead = {
   description?: string | null;
   priority: string;
   status:
-    | 'bidding'
+    | 'draft'
     | 'blocked'
     | 'pending'
+    | 'bidding'
     | 'in_progress'
     | 'review'
+    | 'awaiting_confirmation'
     | 'done'
     | 'rework'
     | 'escalated'
+    | 'cancelled'
     | string;
   created_by_user_id?: string | null;
   created_by_tl: boolean;
@@ -1207,6 +1210,12 @@ export type TeamTLChatResponse = {
 };
 
 export type TeamReviewVerdict = 'approve' | 'rework' | 'escalate';
+
+export type TeamPlanConfirmResponse = {
+  run_id: string;
+  status: string;
+  tasks: TeamTaskRead[];
+};
 
 // ---------------------------------------------------------------------------
 // Team blackboard (增量 2)

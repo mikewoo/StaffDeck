@@ -123,6 +123,8 @@ class TeamTaskCreateRequest(BaseModel):
     description: str | None = None
     priority: str = "normal"
     assignee_agent_id: str | None = None
+    # 人建任务也可声明前置任务(同团队 task_id);前置全部成功后才派发
+    depends_on_task_ids: list[str] = Field(default_factory=list)
 
 
 class TeamTLChatRequest(BaseModel):
@@ -154,6 +156,31 @@ class ReviewOverrideRequest(BaseModel):
 class TeamTaskResumeRequest(BaseModel):
     tenant_id: str
     answer: str
+
+
+class TeamPlanConfirmRequest(BaseModel):
+    tenant_id: str
+
+
+class TeamStageConfirmRequest(BaseModel):
+    tenant_id: str
+    comment: str | None = None
+
+
+class TeamStageReworkRequest(BaseModel):
+    tenant_id: str
+    comment: str
+
+
+class TeamTaskCancelRequest(BaseModel):
+    tenant_id: str
+    reason: str | None = None
+
+
+class TeamPlanConfirmResponse(BaseModel):
+    run_id: str
+    status: str
+    tasks: list[TeamTaskRead] = Field(default_factory=list)
 
 
 class AwardOverrideRequest(BaseModel):

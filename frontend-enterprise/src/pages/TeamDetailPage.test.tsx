@@ -227,6 +227,12 @@ function stubDetailFetch(overrides?: {
     if (url.includes('/award-override')) {
       return jsonResponse(makeTask({ status: 'pending', assignee_agent_id: 'agent-1' }));
     }
+    if (url.includes('/confirm-plan')) {
+      return jsonResponse({ run_id: 'run-draft', status: 'running', tasks: [] });
+    }
+    if (url.includes('/confirm-stage')) return jsonResponse(makeTask({ status: 'done' }));
+    if (url.includes('/stage-rework')) return jsonResponse(makeTask({ status: 'rework' }));
+    if (url.includes('/cancel')) return jsonResponse(makeTask({ status: 'cancelled' }));
     if (url.includes('/override')) return jsonResponse(makeTask({ status: 'done' }));
     const detailMatch = url.match(/\/tasks\/([^/?]+)\?/);
     if (detailMatch && overrides?.taskDetails?.[detailMatch[1]]) {
@@ -414,6 +420,96 @@ describe('TeamDetailPage', () => {
       expect(overrideCall).toBeTruthy();
       const body = JSON.parse(String(overrideCall?.[1]?.body)) as Record<string, unknown>;
       expect(body.verdict).toBe('approve');
+    });
+  });
+
+  it('confirms a draft plan from the board banner', async () => {
+    const user = userEvent.setup();
+    const draft = makeTask({
+      id: 'task-draft',
+      title: '待确认的拆分任务',
+      status: 'draft',
+      team_run_id: 'run-draft',
+    });
+    const fetchMock = stubDetailFetch({
+      taskList: [draft],
+      taskDetails: { 'task-draft': draft },
+    });
+    renderDetail();
+
+    const confirm = await screen.findByRole('button', { name: '确认计划并派发' });
+    await user.click(confirm);
+
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(([input]) =>
+        String(input).includes('/runs/run-draft/confirm-plan'),
+      );
+      expect(call).toBeTruthy();
+      expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ tenant_id: 'tenant_demo' });
+    });
+  });
+
+  it('confirms a stage or returns it for rework with feedback', async () => {
+    const user = userEvent.setup();
+    const stageTask = makeTask({
+      id: 'task-stage',
+      title: '登录功能待确认',
+      status: 'awaiting_confirmation',
+      team_run_id: 'run-stage',
+      report: { full_reply: '登录功能已完成' },
+    });
+    const fetchMock = stubDetailFetch({
+      taskList: [stageTask],
+      taskDetails: { 'task-stage': stageTask },
+    });
+    renderDetail();
+
+    const board = screen.getByLabelText('任务看板');
+    await user.click(await within(board).findByText('登录功能待确认'));
+    let dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: '确认完成' }));
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([input]) =>
+        String(input).includes('/tasks/task-stage/confirm-stage'),
+      )).toBe(true);
+    });
+
+    await user.click(await within(board).findByText('登录功能待确认'));
+    dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText('阶段确认意见'), '补充失败场景单测');
+    await user.click(within(dialog).getByRole('button', { name: '退回重做' }));
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(([input]) =>
+        String(input).includes('/tasks/task-stage/stage-rework'),
+      );
+      expect(call).toBeTruthy();
+      expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({
+        tenant_id: 'tenant_demo',
+        comment: '补充失败场景单测',
+      });
+    });
+  });
+
+  it('creates a task with selected dependencies', async () => {
+    const user = userEvent.setup();
+    const fetchMock = stubDetailFetch();
+    renderDetail();
+
+    const board = screen.getByLabelText('任务看板');
+    await user.click(await within(board).findByRole('button', { name: '新建任务' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText('任务标题'), '后置集成');
+    await user.click(within(dialog).getByRole('checkbox', { name: /写周报/ }));
+    await user.click(within(dialog).getByRole('button', { name: '创建' }));
+
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(([input, init]) =>
+        String(input).includes('/tasks')
+        && String(init?.method || '').toUpperCase() === 'POST',
+      );
+      expect(call).toBeTruthy();
+      const body = JSON.parse(String(call?.[1]?.body)) as Record<string, unknown>;
+      expect(body.depends_on_task_ids).toEqual(['task-1']);
     });
   });
 

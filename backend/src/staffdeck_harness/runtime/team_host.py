@@ -12,16 +12,19 @@ from staffdeck_harness.contracts.interaction import InteractionCall, Interaction
 class TeamHost:
     provider: Any
 
-    def planner_context(self, db, team):
+    def planner_context(self, db, team, **kwargs):
         invoke = getattr(self.provider, "invoke", None)
         if not callable(invoke):
-            return self.provider.planner_context(db, team)
+            return self.provider.planner_context(db, team, **kwargs)
         from app.teams.wakeup import build_team_planner_context
         from app.session.session_schema import TeamPlannerContext
 
+        payload = {"team_id": team.id}
+        if kwargs.get("tl_session_id"):
+            payload["tl_session_id"] = kwargs["tl_session_id"]
         result = invoke(
-            InteractionContext({}, lambda: build_team_planner_context(db, team)),
-            InteractionCall("team.context/v1", team.tenant_id, {"team_id": team.id}),
+            InteractionContext({}, lambda: build_team_planner_context(db, team, **kwargs)),
+            InteractionCall("team.context/v1", team.tenant_id, payload),
         )
         return TeamPlannerContext.model_validate(result)
 

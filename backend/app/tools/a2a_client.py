@@ -13,7 +13,7 @@ import httpx
 from sqlmodel import Session, select
 
 from app.config import get_settings
-from app.db.models import A2ATaskEvent, A2ATaskRun, Tool, utc_now
+from app.db.models import A2ATaskEvent, A2ATaskRun, TeamTask, Tool, utc_now
 
 
 _TERMINAL_STATES = {"completed", "failed", "canceled", "cancelled", "rejected"}
@@ -478,7 +478,39 @@ class A2AClient:
             message["taskId"] = continuation["task_id"]
         if continuation.get("context_id"):
             message["contextId"] = continuation["context_id"]
+        if self.session_id:
+            # Lets a server keep per-session state (e.g. the Codex adapter's git
+            # worktree) across rework turns that start a fresh remote task.
+            metadata = message.get("metadata")
+            metadata = dict(metadata) if isinstance(metadata, dict) else {}
+            metadata.setdefault("staffdeck_session_id", self.session_id)
+            upstream = self._git_upstream()
+            if upstream:
+                # Dependent team tasks start from their finished upstream tasks' code.
+                metadata.setdefault("staffdeck_git_upstream", upstream)
+            message["metadata"] = metadata
         return message
+
+    def _git_upstream(self) -> list[dict[str, str]]:
+        """Branch and commit of each finished task the session's team task depends on."""
+        task = self.db.exec(
+            select(TeamTask).where(TeamTask.session_id == self.session_id)
+        ).first()
+        if task is None or not task.depends_on_task_ids_json:
+            return []
+        upstream: list[dict[str, str]] = []
+        for task_id in task.depends_on_task_ids_json:
+            dependency = self.db.get(TeamTask, task_id)
+            if dependency is None or dependency.team_id != task.team_id:
+                continue
+            if dependency.status != "done":
+                continue
+            report = dependency.report_json if isinstance(dependency.report_json, dict) else {}
+            git = report.get("git") if isinstance(report.get("git"), dict) else {}
+            commit = str(git.get("commit") or "").strip()
+            if commit and not git.get("error"):
+                upstream.append({"task_id": task_id, "branch": str(git.get("branch") or ""), "commit": commit})
+        return upstream
 
     def _send_params(self, message: dict[str, Any]) -> dict[str, Any]:
         modes = self.config.get("accepted_output_modes")

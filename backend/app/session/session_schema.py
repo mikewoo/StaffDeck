@@ -255,10 +255,27 @@ class TeamPlannerMember(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
 
 
+class TeamPlannerDraftTask(BaseModel):
+    task_id: str
+    title: str
+    description: Optional[str] = None
+    assignee_agent_id: Optional[str] = None
+    depends_on_task_ids: list[str] = Field(default_factory=list)
+
+
+class TeamPlannerDraftPlan(BaseModel):
+    """当前 TL 会话里待用户确认的任务拆分草案(plan_approval 开启时才有)。"""
+
+    run_id: str
+    version: int = 1
+    tasks: list[TeamPlannerDraftTask] = Field(default_factory=list)
+
+
 class TeamPlannerContext(BaseModel):
     team_id: str
     leader_agent_id: str
     members: list[TeamPlannerMember] = Field(default_factory=list)
+    draft_plan: Optional[TeamPlannerDraftPlan] = None
 
 
 class ChatAttachmentRead(BaseModel):
