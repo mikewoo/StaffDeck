@@ -1602,6 +1602,7 @@ class TeamRun(SQLModel, table=True):
     source_turn_id: str = Field(index=True)
     created_by_user_id: Optional[str] = Field(default=None, index=True)
     # planning -> running/awaiting_input -> synthesizing -> completed/failed
+    # plan_approval 开启时: awaiting_approval -> running (确认) / superseded (被新版草案取代)
     status: str = Field(default="planning", index=True)
     synthesis_session_id: Optional[str] = Field(default=None, index=True)
     final_message_id: Optional[str] = Field(default=None, index=True)

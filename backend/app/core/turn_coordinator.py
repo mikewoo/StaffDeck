@@ -495,7 +495,9 @@ class TurnCoordinator:
         if request.interaction_mode == "team_tl" and session.team_id:
             team = self.db.get(Team, session.team_id)
             if team is not None and team_context is None:
-                team_context = self._team_provider().planner_context(self.db, team)
+                team_context = self._team_provider().planner_context(
+                    self.db, team, tl_session_id=session.id
+                )
         if self.slash_command:
             if self.slash_command.kind in {"skill", "tool"}:
                 direct_manifest = self.manifests.build(
@@ -833,7 +835,13 @@ class TurnCoordinator:
         reply = _single_task_reply(execution_results)
         if team_publish_result is not None and not execution_results:
             task_count = len(team_publish_result.task_ids)
-            reply = f"已完成 {task_count} 个团队任务的拆分与派发。"
+            if getattr(team_publish_result, "draft", False):
+                reply = (
+                    f"已拟定 {task_count} 个团队任务的拆分草案,尚未派发。"
+                    "你可以直接告诉我哪里需要调整;确认无误后请点击「确认计划」。"
+                )
+            else:
+                reply = f"已完成 {task_count} 个团队任务的拆分与派发。"
         is_handoff = any(result.status == "handoff" for result in execution_results)
         # Stream as we generate unless a supervision hook may refuse/rewrite the final text; in
         # that case buffer, supervise, then emit — never stream text that may be withdrawn.
@@ -909,12 +917,28 @@ class TurnCoordinator:
         if team_publish_result is not None:
             assistant_metadata["team_run_id"] = team_publish_result.run_id
             assistant_metadata["team_task_ids"] = list(team_publish_result.task_ids)
-            assistant_metadata["team_progress"] = {
-                "phase": "collecting",
-                "completed_tasks": 0,
-                "total_tasks": len(team_publish_result.task_ids),
-                "status_text": "正在等待成员回复",
-            }
+            if getattr(team_publish_result, "draft", False):
+                # 草案待确认:不展示收集进度,前端据此显示「确认计划」操作
+                assistant_metadata["team_plan_draft"] = {
+                    "run_id": team_publish_result.run_id,
+                    "task_ids": list(team_publish_result.task_ids),
+                    "superseded_run_ids": list(
+                        getattr(team_publish_result, "superseded_run_ids", ()) or ()
+                    ),
+                }
+                assistant_metadata["team_progress"] = {
+                    "phase": "awaiting_approval",
+                    "completed_tasks": 0,
+                    "total_tasks": len(team_publish_result.task_ids),
+                    "status_text": "任务拆分草案待确认",
+                }
+            else:
+                assistant_metadata["team_progress"] = {
+                    "phase": "collecting",
+                    "completed_tasks": 0,
+                    "total_tasks": len(team_publish_result.task_ids),
+                    "status_text": "正在等待成员回复",
+                }
         if request.client_turn_id:
             assistant_metadata["client_turn_id"] = request.client_turn_id
         if request.message_visibility != "visible":

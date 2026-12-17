@@ -20,6 +20,7 @@ from app.db.models import (
     Message,
     Team,
     TeamBlackboardEntry,
+    TeamRun,
     TeamTask,
     TeamTaskBid,
     TeamTaskEvent,
@@ -56,8 +57,13 @@ from app.teams.schema import (
     TeamLeaderUpdateRequest,
     TeamMemberAddRequest,
     TeamMemberRead,
+    TeamPlanConfirmRequest,
+    TeamPlanConfirmResponse,
     TeamRead,
+    TeamStageConfirmRequest,
+    TeamStageReworkRequest,
     TeamTaskBidRead,
+    TeamTaskCancelRequest,
     TeamTaskCreateRequest,
     TeamTaskEventRead,
     TeamTaskRead,
@@ -87,10 +93,16 @@ from app.teams.service import (
     write_blackboard_entries,
 )
 from app.teams.wakeup import (
+    TeamGateError,
     activate_ready_tasks,
     build_tl_chat_context,
+    cancel_team_task,
+    confirm_task_stage,
+    confirm_team_plan,
     enqueue_wake_event,
+    maybe_enqueue_team_synthesis,
     process_tl_reply,
+    request_stage_rework,
     start_bidding,
     start_wakeup_async,
 )
@@ -98,8 +110,8 @@ router = APIRouter(prefix="/api/enterprise/teams", tags=["enterprise:teams"])
 
 TEAM_LOG_EXPORT_SCHEMA = "staffdeck.team-conversation-log.v1"
 
-# 可被人改判的任务状态:TL 验收后(review)或已升级(escalated)
-OVERRIDABLE_STATUSES = {"review", "escalated"}
+# 可被人改判的任务状态:TL 验收后(review)、阶段待确认(awaiting_confirmation)或已升级(escalated)
+OVERRIDABLE_STATUSES = {"review", "awaiting_confirmation", "escalated"}
 
 # 可被人推翻判罚(改派中标者)的任务状态:竞标中(bidding)或执行开始前(pending)
 AWARD_OVERRIDABLE_STATUSES = {"bidding", "pending"}
@@ -424,7 +436,9 @@ def tl_chat_endpoint(
         client_turn_id=new_id("teamturn"),
         user_id=current_user.id,
         message=request.message,
-        context_injection=build_tl_chat_context(db, team, request.message),
+        context_injection=build_tl_chat_context(
+            db, team, request.message, tl_session_id=session.id
+        ),
         channel="team",
         interaction_mode="team_tl",
     )
@@ -773,16 +787,28 @@ def create_team_task_endpoint(
         member_ids = {item.agent_id for item in list_team_members(db, team.id)}
         if assignee not in member_ids:
             raise HTTPException(status_code=404, detail="Agent is not a team member")
+    dependencies: list[str] = []
+    for raw_id in request.depends_on_task_ids:
+        dependency_id = (raw_id or "").strip()
+        if not dependency_id or dependency_id in dependencies:
+            continue
+        dependency = db.get(TeamTask, dependency_id)
+        if dependency is None or dependency.team_id != team.id:
+            raise HTTPException(
+                status_code=404, detail=f"Dependency task {dependency_id} not found"
+            )
+        dependencies.append(dependency_id)
     task = TeamTask(
         team_id=team.id,
         tenant_id=team.tenant_id,
         title=title,
         description=request.description,
         priority=request.priority or "normal",
-        status="pending",
+        status="blocked" if dependencies else "pending",
         created_by_user_id=current_user.id,
         created_by_tl=False,
         assignee_agent_id=assignee or None,
+        depends_on_task_ids_json=dependencies,
     )
     db.add(task)
     db.flush()
@@ -793,8 +819,27 @@ def create_team_task_endpoint(
         actor_type="user",
         actor_id=current_user.id,
         event_type="task_created",
-        payload={"title": task.title, "assignee_agent_id": assignee or None},
+        payload={
+            "title": task.title,
+            "assignee_agent_id": assignee or None,
+            "depends_on_task_ids": dependencies,
+        },
     )
+    if dependencies:
+        # 有前置任务:先挂 blocked,由依赖激活统一派发(前置已完成时下面立即激活)
+        record_task_event(
+            db,
+            team_id=team.id,
+            task_id=task.id,
+            actor_type="user",
+            actor_id=current_user.id,
+            event_type="task_blocked",
+            payload={"depends_on_task_ids": dependencies},
+        )
+        db.commit()
+        activate_ready_tasks(db, team)
+        db.refresh(task)
+        return _task_read(db, task, with_events=True)
     wake_id: str | None = None
     if assignee:
         wake = enqueue_wake_event(
@@ -1063,8 +1108,10 @@ def override_task_review(
     db.add(task)
     db.commit()
     db.refresh(task)
-    if target in {"done", "escalated"}:
+    if target in {"done", "escalated", "cancelled"}:
         activate_ready_tasks(db, team)
+        if task.team_run_id:
+            maybe_enqueue_team_synthesis(db, team, task.team_run_id)
     if request.verdict == "rework" and task.assignee_agent_id:
         wake = enqueue_wake_event(
             db,
@@ -1138,6 +1185,115 @@ def resume_team_task(
     db.commit()
     db.refresh(task)
     start_wakeup_async(wake.id, db=db)
+    return _task_read(db, task, with_events=True)
+
+
+# ---------- 人工关口:确认计划 / 确认阶段 / 阶段返工 / 取消 ----------
+
+
+def _gate_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, LookupError):
+        return HTTPException(status_code=404, detail=str(exc) or "Not found")
+    if isinstance(exc, TeamGateError):
+        return HTTPException(status_code=409, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+def _gate_task(
+    db: Session, request_tenant_id: str, team_id: str, task_id: str, user: User
+) -> tuple[Team, TeamTask]:
+    ensure_tenant(db, request_tenant_id)
+    _ensure_request_tenant(request_tenant_id, user)
+    team = get_team(db, request_tenant_id, team_id)
+    task = _get_team_task(db, team, task_id)
+    if task.created_by_user_id != user.id:
+        _ensure_team_manager(team, user)
+    return team, task
+
+
+@router.post("/{team_id}/runs/{run_id}/confirm-plan", response_model=TeamPlanConfirmResponse)
+def confirm_team_plan_endpoint(
+    team_id: str,
+    run_id: str,
+    request: TeamPlanConfirmRequest,
+    db: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> TeamPlanConfirmResponse:
+    """明确确认任务拆分草案:草案任务进入 pending/blocked 并派发。"""
+    ensure_tenant(db, request.tenant_id)
+    _ensure_request_tenant(request.tenant_id, current_user)
+    team = get_team(db, request.tenant_id, team_id)
+    run = db.get(TeamRun, run_id)
+    if run is None or run.team_id != team.id:
+        raise HTTPException(status_code=404, detail="Team run not found")
+    if run.created_by_user_id != current_user.id:
+        _ensure_team_manager(team, current_user)
+    try:
+        run = confirm_team_plan(db, team, run_id, actor_id=current_user.id)
+    except (LookupError, TeamGateError, ValueError) as exc:
+        raise _gate_http_error(exc) from exc
+    tasks = db.exec(
+        select(TeamTask).where(TeamTask.team_run_id == run.id).order_by(TeamTask.created_at)
+    ).all()
+    return TeamPlanConfirmResponse(
+        run_id=run.id,
+        status=run.status,
+        tasks=[_task_read(db, task) for task in tasks],
+    )
+
+
+@router.post("/{team_id}/tasks/{task_id}/confirm-stage", response_model=TeamTaskRead)
+def confirm_task_stage_endpoint(
+    team_id: str,
+    task_id: str,
+    request: TeamStageConfirmRequest,
+    db: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> TeamTaskRead:
+    """明确确认阶段产出:awaiting_confirmation -> done。"""
+    team, task = _gate_task(db, request.tenant_id, team_id, task_id, current_user)
+    try:
+        task = confirm_task_stage(
+            db, team, task, actor_id=current_user.id, comment=request.comment
+        )
+    except (LookupError, TeamGateError, ValueError) as exc:
+        raise _gate_http_error(exc) from exc
+    return _task_read(db, task, with_events=True)
+
+
+@router.post("/{team_id}/tasks/{task_id}/stage-rework", response_model=TeamTaskRead)
+def request_stage_rework_endpoint(
+    team_id: str,
+    task_id: str,
+    request: TeamStageReworkRequest,
+    db: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> TeamTaskRead:
+    """阶段关退回:把讨论出的修改意见交回原成员重做。"""
+    team, task = _gate_task(db, request.tenant_id, team_id, task_id, current_user)
+    try:
+        task = request_stage_rework(
+            db, team, task, actor_id=current_user.id, comment=request.comment
+        )
+    except (LookupError, TeamGateError, ValueError) as exc:
+        raise _gate_http_error(exc) from exc
+    return _task_read(db, task, with_events=True)
+
+
+@router.post("/{team_id}/tasks/{task_id}/cancel", response_model=TeamTaskRead)
+def cancel_team_task_endpoint(
+    team_id: str,
+    task_id: str,
+    request: TeamTaskCancelRequest,
+    db: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> TeamTaskRead:
+    """取消任务(执行中的任务不可取消);依赖它的下游随之升级。"""
+    team, task = _gate_task(db, request.tenant_id, team_id, task_id, current_user)
+    try:
+        task = cancel_team_task(db, team, task, actor_id=current_user.id, reason=request.reason)
+    except (LookupError, TeamGateError, ValueError) as exc:
+        raise _gate_http_error(exc) from exc
     return _task_read(db, task, with_events=True)
 
 

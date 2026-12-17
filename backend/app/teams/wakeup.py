@@ -34,11 +34,18 @@ from app.session.session_schema import (
     ChatTurnResponse,
     PlannedTaskFrame,
     TeamPlannerContext,
+    TeamPlannerDraftPlan,
+    TeamPlannerDraftTask,
     TeamPlannerMember,
 )
 from app.teams.service import (
     BID_HP_INITIAL,
     BID_SCORE_FALLBACK,
+    CANCELLABLE_TASK_STATUSES,
+    TASK_TERMINAL_STATUSES,
+    TEAM_RUN_DRAFT_STATUSES,
+    TEAM_RUN_NON_SYNTHESIZABLE_STATUSES,
+    TEAM_RUN_SYNTHESIZABLE_STATUSES,
     VERDICT_TARGET_STATUS,
     apply_task_transition,
     bid_rebuttal_rounds,
@@ -54,9 +61,12 @@ from app.teams.service import (
     parse_bid_scores,
     parse_blackboard_suggestions,
     parse_tl_review,
+    parse_tl_stage_rework,
     parse_tl_task_assignments,
+    plan_approval_enabled,
     record_task_event,
     select_bid_candidates,
+    stage_confirmation_enabled,
     team_roster_lines,
     team_run_review_enabled,
     task_activation_state,
@@ -78,6 +88,13 @@ TL_ASSIGNMENT_INSTRUCTION = (
     "互不依赖的方向保持无依赖以便并行；确有因果关系时使用 TaskFrame 依赖表达。"
     "员工会在自己的 Harness 中继续拆分任务并选择 SOP、技能、知识库和工具。"
     "如果只是讨论或信息不足，应直接说明或向人提问，不要虚构已经分发的任务。"
+    "若存在 draft 状态的计划草案:用户要求调整拆分时，由规划阶段重新输出完整的成员 TaskFrame "
+    "集合以形成新版本;用户只是讨论时不要重新派发，也不要声称计划已确认。"
+    "若存在 awaiting_confirmation 状态的任务，且用户明确要求修改或返工，不要新建任务，"
+    "输出一个围栏代码块 ```json,内容形如 "
+    '{\"team_stage_rework\": {\"task_id\": \"任务ID\", \"comment\": \"具体修改意见\"}},'
+    "系统会把该任务连同意见退回原成员;用户只是讨论时不要输出该代码块。"
+    "不得替用户确认计划或确认阶段产出，确认只能由用户明确操作。"
 )
 
 TL_REVIEW_INSTRUCTION = (
@@ -132,8 +149,13 @@ TL_BID_JUDGE_REPAIR_MESSAGE = (
 )
 
 
-def build_team_planner_context(db: Session, team: Team) -> TeamPlannerContext:
-    """Project the trusted roster boundary used by the TL TurnPlanner."""
+def build_team_planner_context(
+    db: Session, team: Team, *, tl_session_id: str | None = None
+) -> TeamPlannerContext:
+    """Project the trusted roster boundary used by the TL TurnPlanner.
+
+    plan_approval 开启且给了 TL 会话时,附带该会话里待确认的最新草案,供 TL 按用户意见修订。
+    """
 
     leader = get_team_leader(db, team.id)
     members: list[TeamPlannerMember] = []
@@ -168,10 +190,60 @@ def build_team_planner_context(db: Session, team: Team) -> TeamPlannerContext:
         team_id=team.id,
         leader_agent_id=leader.agent_id if leader is not None else "",
         members=members,
+        draft_plan=(
+            _current_draft_plan(db, team, tl_session_id)
+            if tl_session_id and plan_approval_enabled(team)
+            else None
+        ),
     )
 
 
-def build_tl_chat_context(db: Session, team: Team, user_message: str) -> str:
+def _current_draft_plan(
+    db: Session, team: Team, tl_session_id: str
+) -> TeamPlannerDraftPlan | None:
+    """当前 TL 会话里最新一版待确认草案;version 为本轮讨论里第几版(含已被取代的)。"""
+
+    runs = db.exec(
+        select(TeamRun)
+        .where(TeamRun.team_id == team.id, TeamRun.tl_session_id == tl_session_id)
+        .order_by(TeamRun.created_at)
+    ).all()
+    version = 0
+    current: TeamRun | None = None
+    for run in runs:
+        if run.status in TEAM_RUN_DRAFT_STATUSES or run.status == "superseded":
+            version += 1
+            current = run if run.status in TEAM_RUN_DRAFT_STATUSES else current
+        else:
+            # 已确认派发过的计划之后重新计数
+            version = 0
+            current = None
+    if current is None:
+        return None
+    tasks = db.exec(
+        select(TeamTask)
+        .where(TeamTask.team_run_id == current.id, TeamTask.status == "draft")
+        .order_by(TeamTask.created_at)
+    ).all()
+    return TeamPlannerDraftPlan(
+        run_id=current.id,
+        version=max(version, 1),
+        tasks=[
+            TeamPlannerDraftTask(
+                task_id=task.id,
+                title=task.title,
+                description=task.description,
+                assignee_agent_id=task.assignee_agent_id,
+                depends_on_task_ids=list(task.depends_on_task_ids_json or []),
+            )
+            for task in tasks
+        ],
+    )
+
+
+def build_tl_chat_context(
+    db: Session, team: Team, user_message: str, *, tl_session_id: str | None = None
+) -> str:
     """Build server-only TL context without embedding the visible user message."""
 
     roster = team_roster_lines(db, team)
@@ -181,6 +253,27 @@ def build_tl_chat_context(db: Session, team: Team, user_message: str) -> str:
         lines.append(f"团队简介:{team.description}")
     lines.append("团队花名册:")
     lines.extend(roster or ["- (暂无成员)"])
+    draft = (
+        _current_draft_plan(db, team, tl_session_id)
+        if tl_session_id and plan_approval_enabled(team)
+        else None
+    )
+    if draft is not None:
+        lines.append(
+            f"当前计划草案(run_id={draft.run_id}, 第 {draft.version} 版,尚未确认、未派发):"
+        )
+        for item in draft.tasks:
+            dependency_text = ",".join(item.depends_on_task_ids) or "无"
+            lines.append(
+                f"- task_id={item.task_id} 标题={item.title} "
+                f"负责人={item.assignee_agent_id or '未指派'} 前置任务={dependency_text}"
+            )
+            if item.description:
+                lines.append(f"  说明:{' '.join(item.description.split())[:500]}")
+        lines.append(
+            "用户正在和你讨论这份草案;需要调整时由规划阶段输出完整的修订后 TaskFrame 集合,"
+            "用户明确确认前不得视为已派发。"
+        )
     lines.append("当前未闭环任务:")
     lines.extend(open_tasks or ["- (暂无)"])
     blackboard = blackboard_context_lines(db, team, user_message)
@@ -969,7 +1062,7 @@ def _escalate_task_on_failure(db: Session, event: TeamWakeEvent, exc: Exception)
     if not task_id:
         return
     task = db.get(TeamTask, task_id)
-    if task is None or task.status in {"done", "escalated"}:
+    if task is None or task.status in TASK_TERMINAL_STATUSES:
         return
     try:
         apply_task_transition(
@@ -993,7 +1086,8 @@ def _execute_member_task(db: Session, event: TeamWakeEvent, team: Team, agent: S
         raise RuntimeError("唤醒事件关联的团队任务不存在")
     if task.assignee_agent_id and task.assignee_agent_id != agent.id:
         raise RuntimeError("唤醒目标与任务指派成员不一致")
-    if task.status in {"review", "done", "escalated"}:
+    # awaiting_confirmation 等人工确认、draft 尚未审批，都不能被成员唤醒重新执行。
+    if task.status in {"draft", "review", "awaiting_confirmation", *TASK_TERMINAL_STATUSES}:
         _record_wake_lifecycle(
             db,
             event,
@@ -1096,14 +1190,16 @@ def _execute_member_task(db: Session, event: TeamWakeEvent, team: Team, agent: S
     if suggestions:
         task.report_json["blackboard_suggestions"] = suggestions
     if task.team_run_id and not team_run_review_enabled(team):
-        # 未开启 team_run 逐任务验收:成员完成即 done,由 TL 汇总统一出最终回答
+        # 未开启 team_run 逐任务验收:成员完成即 done,由 TL 汇总统一出最终回答;
+        # 开启阶段确认时先停在 awaiting_confirmation,等人明确确认后才算 done
+        gated = stage_confirmation_enabled(team)
         apply_task_transition(
             db,
             task,
-            "done",
+            "awaiting_confirmation" if gated else "done",
             actor_type="agent",
             actor_id=agent.id,
-            event_type="task_completed",
+            event_type="task_awaiting_confirmation" if gated else "task_completed",
             payload={"wake_event_id": event.id, "team_run_id": task.team_run_id},
         )
         db.add(task)
@@ -1234,6 +1330,12 @@ def build_team_synthesis_message(
             lines.append(f"   交付物:{artifacts}")
         if task.status == "escalated":
             lines.append(f"   未完成原因:{task.review_json or report.get('error') or '任务已升级'}")
+        elif task.status == "cancelled":
+            reason = str((task.review_json or {}).get("cancel_reason") or "").strip()
+            lines.append(
+                "   该任务已被用户取消,没有产出,不要把它描述为已完成。"
+                + (f"取消原因:{reason}" if reason else "")
+            )
     if citations:
         lines.append("团队任务引用（编号已经全局统一，最终回答须保留相应编号）:")
         lines.extend(
@@ -1299,7 +1401,7 @@ def _update_team_run_progress_message(
     if message is None:
         return None
     total = len(tasks)
-    completed = sum(task.status in {"done", "escalated"} for task in tasks)
+    completed = sum(task.status in TASK_TERMINAL_STATUSES for task in tasks)
     resolved_phase = phase
     if resolved_phase is None:
         if run.status == "completed":
@@ -1318,6 +1420,10 @@ def _update_team_run_progress_message(
         else:
             content = f"已完成 {total} 个团队任务的拆分与派发。"
             status_text = "正在等待成员回复"
+        awaiting = sum(task.status == "awaiting_confirmation" for task in tasks)
+        if awaiting:
+            # 阶段确认关:产出已就绪但需要人明确确认,提示用户而非「等待成员」
+            status_text = f"{awaiting} 项阶段产出待你确认"
     elif resolved_phase == "synthesizing":
         content = f"已收到全部 {total} 项成员回复。"
         status_text = "正在整理答案"
@@ -1358,7 +1464,8 @@ def maybe_enqueue_team_synthesis(db: Session, team: Team, run_id: str) -> str | 
     """Start one final TL synthesis after the complete team DAG reaches a terminal state."""
 
     run = db.get(TeamRun, run_id)
-    if run is None or run.team_id != team.id or run.status in {"synthesizing", "completed", "failed"}:
+    # awaiting_approval 的草案尚未确认派发，superseded 已被新版本取代，都不参与汇总。
+    if run is None or run.team_id != team.id or run.status in TEAM_RUN_NON_SYNTHESIZABLE_STATUSES:
         return None
     tasks = list(
         db.exec(
@@ -1381,8 +1488,8 @@ def maybe_enqueue_team_synthesis(db: Session, team: Team, run_id: str) -> str | 
         _update_team_run_progress_message(db, run, tasks, phase="collecting")
         db.commit()
         return None
-    terminal_statuses = {"done", "escalated"}
-    if any(task.status not in terminal_statuses for task in tasks):
+    # awaiting_confirmation 不是终态:等人确认阶段产出后才算 done,汇总自然等待。
+    if any(task.status not in TASK_TERMINAL_STATUSES for task in tasks):
         if run.status == "awaiting_input":
             run.status = "running"
             run.updated_at = utc_now()
@@ -1394,7 +1501,7 @@ def maybe_enqueue_team_synthesis(db: Session, team: Team, run_id: str) -> str | 
         update(TeamRun)
         .where(
             TeamRun.id == run.id,
-            TeamRun.status.in_(["planning", "running", "awaiting_input"]),
+            TeamRun.status.in_(list(TEAM_RUN_SYNTHESIZABLE_STATUSES)),
         )
         .values(status="synthesizing", updated_at=utc_now())
     )
@@ -1446,7 +1553,7 @@ def _execute_team_synthesis(
             .order_by(TeamTask.created_at)
         ).all()
     )
-    if not tasks or any(task.status not in {"done", "escalated"} for task in tasks):
+    if not tasks or any(task.status not in TASK_TERMINAL_STATUSES for task in tasks):
         raise RuntimeError("团队任务尚未全部结束，不能开始最终汇总")
     _update_team_run_progress_message(db, run, tasks, phase="synthesizing")
     db.commit()
@@ -1638,6 +1745,10 @@ def _execute_tl_review(db: Session, event: TeamWakeEvent, team: Team, agent: Sta
         verdict = {**verdict, "verdict": "escalate"}
         transition_payload.update({"reason": "返工次数超限", "max_rework_rounds": rework_limit})
     target = VERDICT_TARGET_STATUS[verdict["verdict"]]
+    if target == "done" and stage_confirmation_enabled(team):
+        # 阶段确认:TL 验收通过后停在 awaiting_confirmation,等人明确确认才算 done
+        target = "awaiting_confirmation"
+        transition_payload["awaiting_confirmation"] = True
     task.review_json = {
         "verdict": verdict["verdict"],
         "comment": verdict["comment"],
@@ -2436,6 +2547,10 @@ def _execute_bid_award(
 class TeamPlanPublishResult:
     run_id: str
     task_ids: list[str]
+    # plan_approval 开启时为 True:任务以 draft 落库,等人确认后才派发
+    draft: bool = False
+    # 被本次草案取代的旧草案 run id(便于前端对比版本)
+    superseded_run_ids: tuple[str, ...] = ()
 
 
 def _normalized_team_activation_condition(frame: PlannedTaskFrame) -> dict:
@@ -2460,6 +2575,44 @@ def _normalized_team_activation_condition(frame: PlannedTaskFrame) -> dict:
         except (TypeError, ValueError):
             condition["minimum"] = 1
     return condition
+
+
+def _supersede_draft_runs(
+    db: Session, *, team: Team, tl_session_id: str, actor_id: str | None
+) -> tuple[str, ...]:
+    """把同一 TL 会话里仍待确认的旧草案标为 superseded,其 draft 任务取消(保留以便对比)。"""
+    runs = db.exec(
+        select(TeamRun).where(
+            TeamRun.team_id == team.id,
+            TeamRun.tl_session_id == tl_session_id,
+            TeamRun.status.in_(list(TEAM_RUN_DRAFT_STATUSES)),
+        )
+    ).all()
+    superseded: list[str] = []
+    for old_run in runs:
+        tasks = db.exec(
+            select(TeamTask).where(
+                TeamTask.team_run_id == old_run.id, TeamTask.status == "draft"
+            )
+        ).all()
+        for task in tasks:
+            apply_task_transition(
+                db,
+                task,
+                "cancelled",
+                actor_type="agent",
+                actor_id=actor_id,
+                event_type="task_draft_superseded",
+                payload={"team_run_id": old_run.id},
+            )
+        old_run.status = "superseded"
+        old_run.updated_at = utc_now()
+        db.add(old_run)
+        _mark_plan_draft_message(db, old_run, "superseded")
+        superseded.append(old_run.id)
+    if superseded:
+        db.flush()
+    return tuple(superseded)
 
 
 def publish_team_planner_frames(
@@ -2495,7 +2648,11 @@ def publish_team_planner_frames(
                 .order_by(TeamTask.created_at)
             ).all()
         ]
-        return TeamPlanPublishResult(run_id=existing_run.id, task_ids=task_ids)
+        return TeamPlanPublishResult(
+            run_id=existing_run.id,
+            task_ids=task_ids,
+            draft=existing_run.status in TEAM_RUN_DRAFT_STATUSES,
+        )
 
     member_ids = {item.agent_id for item in list_team_members(db, team.id)}
     leader = get_team_leader(db, team.id)
@@ -2508,13 +2665,20 @@ def publish_team_planner_frames(
     if not valid_frames:
         return None
 
+    draft = plan_approval_enabled(team)
+    superseded_run_ids: tuple[str, ...] = ()
+    if draft:
+        superseded_run_ids = _supersede_draft_runs(
+            db, team=team, tl_session_id=session.id, actor_id=leader_id or None
+        )
+
     run = TeamRun(
         team_id=team.id,
         tenant_id=team.tenant_id,
         tl_session_id=session.id,
         source_turn_id=source_turn_id,
         created_by_user_id=created_by_user_id,
-        status="planning",
+        status="awaiting_approval" if draft else "planning",
     )
     db.add(run)
     db.flush()
@@ -2553,7 +2717,7 @@ def publish_team_planner_frames(
             source_turn_id=source_turn_id,
             title=title[:200],
             description=description or None,
-            status="blocked" if dependencies else "pending",
+            status="draft" if draft else ("blocked" if dependencies else "pending"),
             created_by_user_id=created_by_user_id,
             created_by_tl=True,
             assignee_agent_id=frame.assignee_agent_id,
@@ -2576,9 +2740,13 @@ def publish_team_planner_frames(
                 "assignee_agent_id": frame.assignee_agent_id,
                 "depends_on_task_ids": dependencies,
                 "activation_condition": dict(task.activation_condition_json or {}),
+                "draft": draft,
             },
         )
-        if dependencies:
+        if draft:
+            # 草案:依赖关系照常落库,确认计划时再决定 pending/blocked 并派发
+            pass
+        elif dependencies:
             record_task_event(
                 db,
                 team_id=team.id,
@@ -2603,6 +2771,15 @@ def publish_team_planner_frames(
             wake_ids.append(wake.id)
         created.append(task)
 
+    if draft:
+        db.commit()
+        return TeamPlanPublishResult(
+            run_id=run.id,
+            task_ids=[task.id for task in created],
+            draft=True,
+            superseded_run_ids=superseded_run_ids,
+        )
+
     run.status = "running"
     run.updated_at = utc_now()
     db.add(run)
@@ -2610,6 +2787,56 @@ def publish_team_planner_frames(
     for wake_id in wake_ids:
         start_wakeup_async(wake_id, db=db)
     return TeamPlanPublishResult(run_id=run.id, task_ids=[task.id for task in created])
+
+
+def _process_tl_stage_rework_actions(
+    db: Session,
+    *,
+    team: Team,
+    session: ChatSession,
+    user: User,
+    reply: str,
+    client_turn_id: str | None,
+) -> list[TeamTask]:
+    """执行 TL 在讨论后输出的阶段返工指令;非待确认任务或非法任务直接忽略。"""
+    actions = parse_tl_stage_rework(reply)
+    if not actions and client_turn_id:
+        for fragment in collect_turn_reply_fragments(
+            db,
+            tenant_id=team.tenant_id,
+            session_id=session.id,
+            client_turn_id=client_turn_id,
+        ):
+            actions = parse_tl_stage_rework(fragment)
+            if actions:
+                break
+    reworked: list[TeamTask] = []
+    for action in actions:
+        task = db.get(TeamTask, action["task_id"])
+        if task is None or task.team_id != team.id:
+            continue
+        review = task.review_json if isinstance(task.review_json, dict) else {}
+        if client_turn_id and review.get("rework_requested_turn_id") == client_turn_id:
+            continue
+        try:
+            reworked.append(
+                request_stage_rework(
+                    db,
+                    team,
+                    task,
+                    actor_id=user.id,
+                    comment=action["comment"],
+                    source_turn_id=client_turn_id,
+                )
+            )
+        except (TeamGateError, ValueError):
+            db.rollback()
+            logger.info(
+                "Ignored TL stage rework for task %s in status %s",
+                task.id,
+                task.status,
+            )
+    return reworked
 
 
 def process_tl_reply(
@@ -2634,6 +2861,14 @@ def process_tl_reply(
     tl_agent = optional_staff_profile(db, team.tenant_id, leader.agent_id)
     if tl_agent is None:
         return []
+    reworked = _process_tl_stage_rework_actions(
+        db,
+        team=team,
+        session=session,
+        user=user,
+        reply=reply,
+        client_turn_id=client_turn_id,
+    )
     if client_turn_id:
         receipt = db.exec(
             select(HarnessTurnRecord).where(
@@ -2650,13 +2885,19 @@ def process_tl_reply(
                 )
             ).first()
             if run is not None:
-                return list(
+                run_tasks = list(
                     db.exec(
                         select(TeamTask)
                         .where(TeamTask.team_run_id == run.id)
                         .order_by(TeamTask.created_at)
                     ).all()
                 )
+                known = {task.id for task in run_tasks}
+                return [*run_tasks, *(task for task in reworked if task.id not in known)]
+    if plan_approval_enabled(team):
+        # 计划需确认时,旧的 team_tasks JSON 直派链路会绕过草案关口,一律不执行;
+        # 任务只能经 TurnPlanner TaskFrame 进入草案,确认后再派发。
+        return reworked
     assignments = parse_tl_task_assignments(reply)
     if not assignments:
         # 最终回复被 ResponseGenerator 改写时,JSON 块可能只存在于 frame 级输出
@@ -2827,7 +3068,8 @@ def process_tl_reply(
         start_wakeup_async(wake_id, db=db)
     for task in bidding_tasks:
         start_bidding(db, team, task)
-    return created
+    known = {task.id for task in created}
+    return [*created, *(task for task in reworked if task.id not in known)]
 
 
 def activate_ready_tasks(db: Session, team: Team) -> list[TeamTask]:
@@ -2886,3 +3128,271 @@ def activate_ready_tasks(db: Session, team: Team) -> list[TeamTask]:
     for task in bidding_tasks:
         start_bidding(db, team, task)
     return activated
+
+
+# ---------- 人工关口:确认计划 / 确认阶段 / 阶段返工 / 取消 ----------
+
+
+class TeamGateError(Exception):
+    """人工关口操作与当前状态不符(API 层转 409)。"""
+
+
+def _fail_pending_task_wakes(db: Session, team: Team, task_id: str, reason: str) -> int:
+    """作废某任务尚未认领的唤醒(含排队中的),避免已取消任务再被执行。"""
+    count = 0
+    for wake in db.exec(
+        select(TeamWakeEvent).where(
+            TeamWakeEvent.team_id == team.id, TeamWakeEvent.status == "pending"
+        )
+    ).all():
+        payload = wake.payload_json if isinstance(wake.payload_json, dict) else {}
+        if str(payload.get("task_id") or "") != task_id:
+            continue
+        wake.status = "failed"
+        wake.error = reason
+        wake.updated_at = utc_now()
+        db.add(wake)
+        count += 1
+    return count
+
+
+def _mark_plan_draft_message(db: Session, run: TeamRun, state: str) -> None:
+    """同步 TL 草案回复的卡片状态(confirmed / superseded),前端据此隐藏「确认计划」。"""
+    message = _team_progress_message(db, run)
+    if message is None:
+        return
+    metadata = dict(message.metadata_json or {})
+    draft_meta = metadata.get("team_plan_draft")
+    if not isinstance(draft_meta, dict):
+        return
+    metadata["team_plan_draft"] = {
+        **draft_meta,
+        "state": state,
+        "updated_at": utc_now().isoformat(),
+    }
+    if state in {"superseded", "cancelled"}:
+        progress = metadata.get("team_progress")
+        metadata["team_progress"] = {
+            **(progress if isinstance(progress, dict) else {}),
+            "phase": state,
+            "status_text": "计划已取消" if state == "cancelled" else "已被新版草案取代",
+        }
+    message.metadata_json = metadata
+    db.add(message)
+
+
+def confirm_team_plan(
+    db: Session, team: Team, run_id: str, *, actor_id: str | None
+) -> TeamRun:
+    """确认任务拆分草案:draft 任务按依赖进入 pending/blocked 并派发,run -> running。"""
+    run = db.get(TeamRun, run_id)
+    if run is None or run.team_id != team.id:
+        raise LookupError("Team run not found")
+    if run.status not in TEAM_RUN_DRAFT_STATUSES:
+        raise TeamGateError(f"Team run in status {run.status} cannot be confirmed")
+    drafts = list(
+        db.exec(
+            select(TeamTask)
+            .where(TeamTask.team_run_id == run.id, TeamTask.status == "draft")
+            .order_by(TeamTask.created_at)
+        ).all()
+    )
+    if not drafts:
+        raise TeamGateError("Draft plan has no tasks left to dispatch")
+    # 原子认领,防止重复点击/并发确认重复派发
+    claim = db.exec(
+        update(TeamRun)
+        .where(TeamRun.id == run.id, TeamRun.status.in_(list(TEAM_RUN_DRAFT_STATUSES)))
+        .values(status="running", updated_at=utc_now())
+    )
+    if claim.rowcount != 1:
+        db.rollback()
+        raise TeamGateError("Team run was already confirmed or superseded")
+    db.refresh(run)
+    wake_ids: list[str] = []
+    bidding_tasks: list[TeamTask] = []
+    for task in drafts:
+        dependencies = list(task.depends_on_task_ids_json or [])
+        apply_task_transition(
+            db,
+            task,
+            "blocked" if dependencies else "pending",
+            actor_type="user",
+            actor_id=actor_id,
+            event_type="task_plan_confirmed",
+            payload={"team_run_id": run.id, "depends_on_task_ids": dependencies},
+        )
+        if dependencies:
+            continue
+        if task.assignee_agent_id:
+            wake = enqueue_wake_event(
+                db,
+                team=team,
+                target_agent_id=task.assignee_agent_id,
+                trigger_type="task_assigned",
+                payload={"task_id": task.id, "team_run_id": run.id},
+            )
+            wake_ids.append(wake.id)
+        else:
+            bidding_tasks.append(task)
+    all_tasks = list(
+        db.exec(
+            select(TeamTask).where(TeamTask.team_run_id == run.id).order_by(TeamTask.created_at)
+        ).all()
+    )
+    _mark_plan_draft_message(db, run, "confirmed")
+    _update_team_run_progress_message(db, run, all_tasks, phase="collecting")
+    db.commit()
+    for wake_id in wake_ids:
+        start_wakeup_async(wake_id, db=db)
+    for task in bidding_tasks:
+        start_bidding(db, team, task)
+    # 草案阶段被取消的前置任务会让下游变为 impossible,在这里统一传播
+    activate_ready_tasks(db, team)
+    maybe_enqueue_team_synthesis(db, team, run.id)
+    db.refresh(run)
+    return run
+
+
+def confirm_task_stage(
+    db: Session,
+    team: Team,
+    task: TeamTask,
+    *,
+    actor_id: str | None,
+    comment: str | None = None,
+) -> TeamTask:
+    """人明确确认阶段产出:awaiting_confirmation -> done,继而激活下游并尝试汇总。"""
+    if task.status != "awaiting_confirmation":
+        raise TeamGateError(f"Task in status {task.status} is not awaiting confirmation")
+    note = (comment or "").strip()
+    apply_task_transition(
+        db,
+        task,
+        "done",
+        actor_type="user",
+        actor_id=actor_id,
+        event_type="stage_confirmed",
+        payload={"comment": note, "team_run_id": task.team_run_id},
+    )
+    review = dict(task.review_json or {})
+    review.update(
+        {
+            "stage_confirmed_by_user_id": actor_id,
+            "stage_confirmed_at": utc_now().isoformat(),
+        }
+    )
+    if note:
+        review["stage_comment"] = note
+    task.review_json = review
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    activate_ready_tasks(db, team)
+    if task.team_run_id:
+        maybe_enqueue_team_synthesis(db, team, task.team_run_id)
+    return task
+
+
+def request_stage_rework(
+    db: Session,
+    team: Team,
+    task: TeamTask,
+    *,
+    actor_id: str | None,
+    comment: str,
+    source_turn_id: str | None = None,
+) -> TeamTask:
+    """阶段关上的返工:把讨论结论作为退回意见交回原成员,沿用同一任务重做。"""
+    feedback = (comment or "").strip()
+    if not feedback:
+        raise ValueError("Rework feedback is required")
+    if task.status != "awaiting_confirmation":
+        raise TeamGateError(f"Task in status {task.status} is not awaiting confirmation")
+    if not task.assignee_agent_id:
+        raise TeamGateError("Task has no assigned member")
+    apply_task_transition(
+        db,
+        task,
+        "rework",
+        actor_type="user",
+        actor_id=actor_id,
+        event_type="stage_rework_requested",
+        payload={"comment": feedback, "team_run_id": task.team_run_id},
+    )
+    review = dict(task.review_json or {})
+    # 清掉补充信息标记,否则成员上下文会把退回意见误当成「用户补充回答」
+    review.pop("input_provided_at", None)
+    review.pop("input_provided_by_user_id", None)
+    review.update(
+        {
+            "verdict": "rework",
+            "comment": feedback,
+            "rework_requested_by_user_id": actor_id,
+            "reviewed_at": utc_now().isoformat(),
+        }
+    )
+    if source_turn_id:
+        # 同一 TL turn 的后处理可能因流式/重试执行多次,据此幂等跳过
+        review["rework_requested_turn_id"] = source_turn_id
+    task.review_json = review
+    db.add(task)
+    wake = enqueue_wake_event(
+        db,
+        team=team,
+        target_agent_id=task.assignee_agent_id,
+        trigger_type="task_rework",
+        payload={"task_id": task.id, "team_run_id": task.team_run_id},
+    )
+    db.commit()
+    db.refresh(task)
+    start_wakeup_async(wake.id, db=db)
+    return task
+
+
+def cancel_team_task(
+    db: Session,
+    team: Team,
+    task: TeamTask,
+    *,
+    actor_id: str | None,
+    reason: str | None = None,
+) -> TeamTask:
+    """人取消任务:作废待执行唤醒;依赖它的下游变为 impossible(升级),run 照常收敛。"""
+    if task.status not in CANCELLABLE_TASK_STATUSES:
+        raise TeamGateError(f"Task in status {task.status} cannot be cancelled")
+    was_draft = task.status == "draft"
+    apply_task_transition(
+        db,
+        task,
+        "cancelled",
+        actor_type="user",
+        actor_id=actor_id,
+        event_type="task_cancelled",
+        payload={"reason": (reason or "").strip(), "team_run_id": task.team_run_id},
+    )
+    _fail_pending_task_wakes(db, team, task.id, "cancelled")
+    note = (reason or "").strip()
+    if note:
+        # 取消原因随任务保留,供 TL 最终汇总向人说明哪些工作没有做
+        task.review_json = {**dict(task.review_json or {}), "cancel_reason": note}
+        db.add(task)
+    run = db.get(TeamRun, task.team_run_id) if task.team_run_id else None
+    if was_draft and run is not None and run.status in TEAM_RUN_DRAFT_STATUSES:
+        remaining = db.exec(
+            select(TeamTask.id).where(
+                TeamTask.team_run_id == run.id, TeamTask.status == "draft"
+            )
+        ).first()
+        if remaining is None:
+            # 草案任务全部被取消:这份计划作废,不再等待确认
+            run.status = "cancelled"
+            run.updated_at = utc_now()
+            db.add(run)
+            _mark_plan_draft_message(db, run, "cancelled")
+    db.commit()
+    db.refresh(task)
+    activate_ready_tasks(db, team)
+    if task.team_run_id:
+        maybe_enqueue_team_synthesis(db, team, task.team_run_id)
+    return task

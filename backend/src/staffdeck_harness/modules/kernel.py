@@ -96,10 +96,10 @@ class CancellationModule:
 class TeamProviderModule:
     module_id = "team.provider"
 
-    def planner_context(self, db: Any, team: Any):
+    def planner_context(self, db: Any, team: Any, **kwargs: Any):
         from app.teams.wakeup import build_team_planner_context
 
-        return build_team_planner_context(db, team)
+        return build_team_planner_context(db, team, **kwargs)
 
     def publish(self, db: Any, **kwargs: Any):
         from app.teams.wakeup import publish_team_planner_frames

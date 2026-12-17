@@ -29,26 +29,74 @@ from app.session.cleanup import (
 TEAM_MEMBER_ROLES = {"leader", "member"}
 
 # 任务状态机:bidding 由竞标流程驱动,bidding -> pending 为中标/改判后待执行。
+#
+# 人工关卡(团队配置开启后才会出现):
+# - draft: 计划草稿,等人确认拆分后才发布为 pending/blocked;被新草稿替换或丢弃时 cancelled。
+# - awaiting_confirmation: 阶段产出已通过 TL 验收(或无需验收),等人明确确认后才 done,
+#   下游依赖与最终汇总只认 done,因此会自然等待。
+# - cancelled: 人取消的任务,终态,对依赖方视为未成功。
 TASK_STATUSES = {
+    "draft",
     "blocked",
     "pending",
     "bidding",
     "in_progress",
     "review",
+    "awaiting_confirmation",
     "done",
     "rework",
     "escalated",
+    "cancelled",
 }
 TASK_TRANSITIONS: dict[str, set[str]] = {
-    "blocked": {"pending", "escalated"},
-    "pending": {"bidding", "in_progress", "escalated"},
-    "in_progress": {"review", "escalated"},
-    "review": {"done", "rework", "escalated"},
-    "rework": {"in_progress", "escalated"},
+    "draft": {"pending", "blocked", "cancelled"},
+    "blocked": {"pending", "escalated", "cancelled"},
+    "pending": {"bidding", "in_progress", "escalated", "cancelled"},
+    "in_progress": {"review", "awaiting_confirmation", "escalated"},
+    "review": {"done", "rework", "escalated", "awaiting_confirmation", "cancelled"},
+    "awaiting_confirmation": {"done", "rework", "escalated", "cancelled"},
+    "rework": {"in_progress", "escalated", "cancelled"},
     "bidding": {"pending", "escalated"},
     "done": set(),
     "escalated": set(),
+    "cancelled": set(),
 }
+
+# 不再推进的任务状态:汇总、依赖求值、迟到唤醒都以此为准
+TASK_TERMINAL_STATUSES = frozenset({"done", "escalated", "cancelled"})
+# 人可以取消的状态。in_progress 不允许取消:成员 turn 正在执行,中途改状态会和回写冲突。
+CANCELLABLE_TASK_STATUSES = frozenset(
+    {"draft", "blocked", "pending", "review", "awaiting_confirmation", "rework"}
+)
+# 未闭环任务:TL 对话上下文里列出,含待审批草稿与待人工确认的阶段产出
+OPEN_TASK_STATUSES = frozenset(
+    {"draft", "blocked", "pending", "in_progress", "review", "awaiting_confirmation", "rework"}
+)
+
+# team_run 状态:
+# awaiting_approval(草案待确认)-> running/awaiting_input -> synthesizing -> completed/failed;
+# 草案被新版本取代时 awaiting_approval -> superseded;草案任务全部被取消时 -> cancelled。
+TEAM_RUN_STATUSES = frozenset(
+    {
+        "awaiting_approval",
+        "superseded",
+        "cancelled",
+        "planning",
+        "running",
+        "awaiting_input",
+        "synthesizing",
+        "completed",
+        "failed",
+    }
+)
+# 可以被原子认领进入 synthesizing 的 team_run 状态
+TEAM_RUN_SYNTHESIZABLE_STATUSES = ("planning", "running", "awaiting_input")
+# 不触发汇总的 team_run 状态:草案未确认、已被取代、已在汇总或已结束
+TEAM_RUN_NON_SYNTHESIZABLE_STATUSES = frozenset(TEAM_RUN_STATUSES) - frozenset(
+    TEAM_RUN_SYNTHESIZABLE_STATUSES
+)
+# 草案待确认的 team_run 状态:任务为 draft,不派发、不汇总
+TEAM_RUN_DRAFT_STATUSES = frozenset({"awaiting_approval"})
 
 # 人/TL 验收结论 -> 目标状态
 VERDICT_TARGET_STATUS = {"approve": "done", "rework": "rework", "escalate": "escalated"}
@@ -88,7 +136,15 @@ def strip_team_control_blocks(text: str) -> str:
             return match.group(0)
         if isinstance(value, dict) and any(
             key in value
-            for key in ("team_tasks", "team_review", "blackboard_suggestions", "bid", "bid_scores", "bid_award")
+            for key in (
+                "team_tasks",
+                "team_review",
+                "team_stage_rework",
+                "blackboard_suggestions",
+                "bid",
+                "bid_scores",
+                "bid_award",
+            )
         ):
             return ""
         return match.group(0)
@@ -149,6 +205,31 @@ def parse_tl_task_assignments(reply: str) -> list[dict[str, Any]]:
     return tasks
 
 
+def parse_tl_stage_rework(reply: str) -> list[dict[str, str]]:
+    """解析 TL 在阶段关上发起的返工指令:{"team_stage_rework": {...}|[...]}。
+
+    只提取 task_id + comment;是否允许退回由调用方按任务状态校验。
+    """
+    actions: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for block in extract_json_blocks(reply):
+        raw = block.get("team_stage_rework")
+        if isinstance(raw, dict):
+            items = [raw]
+        elif isinstance(raw, list):
+            items = [item for item in raw if isinstance(item, dict)]
+        else:
+            continue
+        for item in items:
+            task_id = str(item.get("task_id") or "").strip()
+            comment = str(item.get("comment") or "").strip()
+            if not task_id or not comment or task_id in seen:
+                continue
+            seen.add(task_id)
+            actions.append({"task_id": task_id, "comment": comment})
+    return actions
+
+
 def task_activation_state(db: Session, task: TeamTask) -> str:
     """计算 blocked 任务的通用激活结果:ready / blocked / impossible。"""
     dependency_ids = list(task.depends_on_task_ids_json or [])
@@ -164,8 +245,9 @@ def task_activation_state(db: Session, task: TeamTask) -> str:
         item.status == "escalated" and bool((item.report_json or {}).get("needs_input"))
         for item in rows
     ]
+    # cancelled 是终态但不算成功：依赖它的 all_succeeded 任务会变为 impossible。
     terminal = [
-        status == "done" or (status == "escalated" and not waiting)
+        status in {"done", "cancelled"} or (status == "escalated" and not waiting)
         for status, waiting in zip(statuses, waiting_for_input, strict=True)
     ]
     succeeded = sum(status == "done" for status in statuses)
@@ -550,7 +632,7 @@ def open_tasks_summary(db: Session, team: Team) -> list[str]:
     rows = db.exec(
         select(TeamTask).where(
             TeamTask.team_id == team.id,
-            TeamTask.status.in_(["blocked", "pending", "in_progress", "review", "rework"]),
+            TeamTask.status.in_(list(OPEN_TASK_STATUSES)),
         )
     ).all()
     result: list[str] = []
@@ -562,6 +644,18 @@ def open_tasks_summary(db: Session, team: Team) -> list[str]:
         dependencies = list(row.depends_on_task_ids_json or [])
         if dependencies:
             line += f" 前置任务={','.join(dependencies)} 激活条件={row.activation_condition_json or {}}"
+        if row.status in {"review", "awaiting_confirmation"}:
+            # 阶段讨论需要看到成员实际产出与上一轮验收意见,不能只有标题
+            report = row.report_json if isinstance(row.report_json, dict) else {}
+            output = str(report.get("full_reply") or report.get("summary") or "").strip()
+            if output:
+                line += f" 产出摘要={' '.join(output.split())[:600]}"
+            review = row.review_json if isinstance(row.review_json, dict) else {}
+            review_comment = str(review.get("comment") or "").strip()
+            if review_comment:
+                line += f" 验收意见={' '.join(review_comment.split())[:300]}"
+        elif row.status == "draft" and row.description:
+            line += f" 草案说明={' '.join(row.description.split())[:300]}"
         result.append(line)
     return result
 
@@ -731,13 +825,27 @@ def member_concurrency(team: Team) -> int:
 DEFAULT_MAX_REWORK_ROUNDS = 2
 
 
-def team_run_review_enabled(team: Team) -> bool:
-    """TL 规划的 team_run 任务是否逐任务经 TL 验收:默认关闭(成员完成即 done)。"""
+def _config_flag(team: Team, key: str) -> bool:
     config = team.config_json if isinstance(team.config_json, dict) else {}
-    value = config.get("team_run_review", False)
+    value = config.get(key, False)
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return value is True
+
+
+def team_run_review_enabled(team: Team) -> bool:
+    """TL 规划的 team_run 任务是否逐任务经 TL 验收:默认关闭(成员完成即 done)。"""
+    return _config_flag(team, "team_run_review")
+
+
+def plan_approval_enabled(team: Team) -> bool:
+    """TL 的任务拆分是否先存为草稿,等人确认后才派发:默认关闭。"""
+    return _config_flag(team, "plan_approval")
+
+
+def stage_confirmation_enabled(team: Team) -> bool:
+    """team_run 任务完成(及 TL 验收通过)后是否停在 awaiting_confirmation 等人确认:默认关闭。"""
+    return _config_flag(team, "stage_confirmation")
 
 
 def max_rework_rounds(team: Team) -> int:

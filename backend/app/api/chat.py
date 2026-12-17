@@ -995,7 +995,7 @@ def chat_turn(
         request = request.model_copy(
             update={
                 "context_injection": build_tl_chat_context(
-                    db, team_tl_team, original_message
+                    db, team_tl_team, original_message, tl_session_id=chat_session.id
                 ),
                 "interaction_mode": "team_tl",
             }
@@ -1077,7 +1077,10 @@ def chat_stream(
         request = request.model_copy(
             update={
                 "context_injection": build_tl_chat_context(
-                    db, db.get(Team, team_tl_team_id), original_message
+                    db,
+                    db.get(Team, team_tl_team_id),
+                    original_message,
+                    tl_session_id=chat_session.id,
                 ),
                 "interaction_mode": "team_tl",
             }
