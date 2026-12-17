@@ -10,6 +10,7 @@ from sqlmodel import Session, select
 
 from staffdeck_harness.runtime.staff_directory import staff_profile, optional_staff_profile
 from app.db.models import (
+    A2ATaskRun,
     ChatSession,
     Team,
     TeamBlackboardEntry,
@@ -627,6 +628,71 @@ def team_roster_lines(db: Session, team: Team) -> list[str]:
     return lines
 
 
+TEAM_GIT_DIFF_CONTEXT_LIMIT = 4000
+TEAM_GIT_FILES_CONTEXT_LIMIT = 30
+
+
+def latest_session_git_changes(db: Session, session_id: str | None) -> dict[str, Any]:
+    """成员会话里最近一次 A2A 调用回传的 git 结果(Codex 适配器的分支/提交/diff)。
+
+    worktree 在退回重做之间复用,diff 相对基线累计,所以取最近一次即可代表当前分支状态。
+    """
+    if not session_id:
+        return {}
+    runs = db.exec(
+        select(A2ATaskRun)
+        .where(A2ATaskRun.direction == "client", A2ATaskRun.session_id == session_id)
+        .order_by(A2ATaskRun.updated_at.desc())
+    ).all()
+    for run in runs:
+        result = run.result_json if isinstance(run.result_json, dict) else {}
+        metadata = result.get("metadata")
+        git = metadata.get("staffdeck_git") if isinstance(metadata, dict) else None
+        if isinstance(git, dict) and git:
+            return dict(git)
+    return {}
+
+
+def git_changes_brief(git: Any) -> str:
+    """一行代码改动摘要:分支、提交、文件数;无 git 结果时返回空串。"""
+    if not isinstance(git, dict) or not git:
+        return ""
+    parts = [f"分支 {git.get('branch') or '(未知)'}"]
+    commit = str(git.get("commit") or "")[:12]
+    if commit:
+        parts.append(f"提交 {commit}")
+    files = git.get("files")
+    if isinstance(files, list):
+        parts.append(f"{len(files)} 个文件")
+    if git.get("committed") is False:
+        parts.append("本轮无新改动")
+    if git.get("error"):
+        parts.append(f"提交失败:{' '.join(str(git['error']).split())[:200]}")
+    return " ".join(parts)
+
+
+def git_changes_lines(git: Any, *, diff_limit: int = TEAM_GIT_DIFF_CONTEXT_LIMIT) -> list[str]:
+    """验收/讨论上下文里的代码改动段:摘要、改动文件、diffstat 与截断后的 diff。"""
+    brief = git_changes_brief(git)
+    if not brief:
+        return []
+    lines = [f"代码改动(相对基线 {git.get('base') or ''}):{brief}"]
+    files = git.get("files")
+    if isinstance(files, list) and files:
+        shown = [str(item) for item in files[:TEAM_GIT_FILES_CONTEXT_LIMIT]]
+        more = f" 等共 {len(files)} 个" if len(files) > len(shown) else ""
+        lines.append(f"改动文件:{', '.join(shown)}{more}")
+    diff_stat = str(git.get("diff_stat") or "").strip()
+    if diff_stat:
+        lines.extend(["改动统计:", "```", diff_stat, "```"])
+    diff = str(git.get("diff") or "")
+    if diff and diff_limit > 0:
+        lines.extend(["```diff", diff[:diff_limit].rstrip(), "```"])
+        if len(diff) > diff_limit or git.get("diff_truncated"):
+            lines.append("(diff 已截断,完整改动以分支为准。)")
+    return lines
+
+
 def open_tasks_summary(db: Session, team: Team) -> list[str]:
     """当前未闭环任务摘要,供 TL 对话上下文。"""
     rows = db.exec(
@@ -650,6 +716,9 @@ def open_tasks_summary(db: Session, team: Team) -> list[str]:
             output = str(report.get("full_reply") or report.get("summary") or "").strip()
             if output:
                 line += f" 产出摘要={' '.join(output.split())[:600]}"
+            git_brief = git_changes_brief(report.get("git"))
+            if git_brief:
+                line += f" 代码改动={git_brief}"
             review = row.review_json if isinstance(row.review_json, dict) else {}
             review_comment = str(review.get("comment") or "").strip()
             if review_comment:

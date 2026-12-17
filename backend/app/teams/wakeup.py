@@ -52,6 +52,8 @@ from app.teams.service import (
     blackboard_context_lines,
     candidate_hp,
     get_team_leader,
+    git_changes_lines,
+    latest_session_git_changes,
     list_team_members,
     max_rework_rounds,
     member_concurrency,
@@ -345,6 +347,8 @@ def build_tl_review_message(db: Session, team: Team, task: TeamTask) -> str:
         lines.append("团队黑板(相关工作记忆):")
         lines.extend(blackboard)
     lines.append(f"成员报告:{report_text}")
+    # 以结构化 git 结果为准核对代码交付,不依赖成员回复是否转述了改动
+    lines.extend(git_changes_lines(report.get("git")))
     lines.append(TL_REVIEW_INSTRUCTION)
     suggestions = report.get("blackboard_suggestions")
     if isinstance(suggestions, list) and suggestions:
@@ -1150,6 +1154,8 @@ def _execute_member_task(db: Session, event: TeamWakeEvent, team: Team, agent: S
         session_id=session.id,
         client_turn_id=event.id,
     )
+    # 先查 git 结果再整体赋值:查询会触发 autoflush,之后对 JSON 字段的原地修改不会被持久化
+    git_changes = latest_session_git_changes(db, session.id)
     task.report_json = {
         "summary": reply[:500],
         "full_reply": reply,
@@ -1158,6 +1164,8 @@ def _execute_member_task(db: Session, event: TeamWakeEvent, team: Team, agent: S
         "citations": turn_result.citations,
         "artifacts": turn_result.artifacts,
         "finished_at": utc_now().isoformat(),
+        # 成员回复是 Agent 自己的总结,未必转述代码改动;结构化挂上分支与 diff,供 TL 验收核对
+        **({"git": git_changes} if git_changes else {}),
     }
     if outcome == "needs_input":
         # 成员需要补充信息(如索要合同文本):保留提问,升级给人;

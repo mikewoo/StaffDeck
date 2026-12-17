@@ -2579,3 +2579,105 @@ def test_synthesis_message_states_cancelled_tasks_have_no_output() -> None:
         assert "导出报表" in message
         assert "该任务已被用户取消,没有产出" in message
         assert "取消原因:需求已撤回" in message
+
+
+# ---------- 代码改动(Codex worktree 的 git 结果)进入验收上下文 ----------
+
+
+def _git_result(**extra: object) -> dict:
+    return {
+        "branch": "staffdeck/sess-1",
+        "base": "HEAD",
+        "commit": "abcdef1234567890",
+        "committed": True,
+        "files": ["app.py"],
+        "diff_stat": " app.py | 1 +",
+        "diff": "+print('v2')\n",
+        **extra,
+    }
+
+
+def _a2a_run(session_id: str, git: dict | None, *, direction: str = "client", age: int = 0):
+    from app.db.models import A2ATaskRun
+
+    stamp = utc_now() - timedelta(minutes=age)
+    return A2ATaskRun(
+        direction=direction,
+        tenant_id="tenant_demo",
+        session_id=session_id,
+        endpoint_url="http://codex.local/api/a2a/codex",
+        status="completed",
+        result_json={"metadata": {"staffdeck_git": git}} if git else {"text": "ok"},
+        created_at=stamp,
+        updated_at=stamp,
+    )
+
+
+def test_latest_session_git_changes_uses_newest_client_run() -> None:
+    from app.teams.service import latest_session_git_changes
+
+    with _test_session() as db:
+        db.add(_a2a_run("sess-1", _git_result(commit="old"), age=10))
+        db.add(_a2a_run("sess-1", _git_result(commit="new"), age=1))
+        db.add(_a2a_run("sess-1", None, age=0))  # 最近一次没带 git 的调用不覆盖
+        db.add(_a2a_run("sess-1", _git_result(commit="server"), direction="server", age=0))
+        db.add(_a2a_run("sess-2", _git_result(commit="other"), age=0))
+        db.commit()
+
+        assert latest_session_git_changes(db, "sess-1")["commit"] == "new"
+        assert latest_session_git_changes(db, "missing") == {}
+        assert latest_session_git_changes(db, None) == {}
+
+
+def test_tl_review_and_open_tasks_include_git_changes() -> None:
+    from app.teams.service import git_changes_lines, open_tasks_summary
+
+    with _test_session() as db:
+        team = _seed_team(db)
+        task = _make_task(db, team, status="review")
+        task.report_json = {"summary": "做完了", "full_reply": "做完了", "git": _git_result()}
+        db.add(task)
+        db.commit()
+
+        message = wakeup.build_tl_review_message(db, team, task)
+        assert "代码改动(相对基线 HEAD):分支 staffdeck/sess-1 提交 abcdef123456 1 个文件" in message
+        assert "改动文件:app.py" in message
+        assert "+print('v2')" in message
+
+        summary = "\n".join(open_tasks_summary(db, team))
+        assert "代码改动=分支 staffdeck/sess-1 提交 abcdef123456 1 个文件" in summary
+
+    assert git_changes_lines({}) == []
+    clipped = git_changes_lines(_git_result(diff="x" * 50), diff_limit=10)
+    assert "x" * 10 in clipped and "x" * 11 not in "\n".join(clipped)
+    assert clipped[-1] == "(diff 已截断,完整改动以分支为准。)"
+    failed = git_changes_lines({"branch": "staffdeck/b", "error": "boom"})
+    assert "提交失败:boom" in failed[0]
+
+
+def test_member_report_carries_session_git_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        task = _make_task(db, team)
+        wake = enqueue_wake_event(
+            db, team=team, target_agent_id="agent_worker",
+            trigger_type="task_assigned", payload={"task_id": task.id},
+        )
+        db.commit()
+        _stub_start_wakeup(monkeypatch)
+
+        def fake_turn(turn_db, *args, **kwargs):
+            # 成员回复不转述代码改动;git 结果只在本会话的 A2A 调用记录里
+            turn_db.add(_a2a_run(kwargs["session_id"], _git_result()))
+            turn_db.commit()
+            return "已完成"
+
+        monkeypatch.setattr(wakeup, "run_agent_turn", fake_turn)
+        monkeypatch.setattr(wakeup, "_team_harness_outcome", lambda *args, **kwargs: "completed")
+        assert claim_wake_event(db, wake.id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, wake.id))
+
+        db.refresh(task)
+        assert task.report_json["full_reply"] == "已完成"
+        assert task.report_json["git"]["branch"] == "staffdeck/sess-1"
+        assert task.report_json["git"]["commit"] == "abcdef1234567890"
