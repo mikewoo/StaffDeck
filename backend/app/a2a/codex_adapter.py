@@ -4,6 +4,7 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -215,9 +216,24 @@ def _submit_message_locked(
     settings = get_settings()
     workspace_root = Path(settings.codex_a2a_workspace_root or "/tmp/staffdeck-codex-a2a")
     task_public_id = uuid.uuid4().hex
-    workspace = (workspace_root / task_public_id).resolve()
-    workspace.mkdir(parents=True, exist_ok=True)
-    attachment_paths = _materialize_message_files(message, workspace)
+    git_info: dict[str, str] = {}
+    if str(getattr(settings, "codex_a2a_git_repo", "") or "").strip():
+        workspace, git_info = _prepare_git_worktree(
+            settings,
+            workspace_root,
+            _message_work_key(message) or task_public_id,
+            _message_upstream(message),
+        )
+    else:
+        workspace = (workspace_root / task_public_id).resolve()
+        workspace.mkdir(parents=True, exist_ok=True)
+    if git_info:
+        _ensure_workspace_idle(workspace)
+    attachment_paths = _materialize_message_files(
+        message,
+        workspace,
+        subdir=_GIT_ATTACHMENT_DIR if git_info else "attachments",
+    )
     if attachment_paths:
         prompt += "\n\nAttached files are available at:\n" + "\n".join(
             f"- {path}" for path in attachment_paths
@@ -233,7 +249,12 @@ def _submit_message_locked(
         context_id=context_id,
         invocation_id=message_id or None,
         status="submitted",
-        request_json={"prompt": prompt, "workspace": str(workspace), "resume": False},
+        request_json={
+            "prompt": prompt,
+            "workspace": str(workspace),
+            "resume": False,
+            **({"git": git_info} if git_info else {}),
+        },
         started_at=utc_now(),
     )
     with Session(engine) as db:
@@ -274,6 +295,8 @@ def _run_codex_task(task_id: str, *, recovery: bool = False) -> None:
         prompt = str(task.request_json.get("prompt") or "")
         workspace = Path(str(task.request_json.get("workspace") or "")).resolve()
         workspace.mkdir(parents=True, exist_ok=True)
+        raw_git = task.request_json.get("git")
+        git_info: dict[str, str] = dict(raw_git) if isinstance(raw_git, dict) else {}
         before = _workspace_snapshot(workspace)
         task.status = "working"
         task.recovery_attempts += 1 if recovery else 0
@@ -395,13 +418,24 @@ def _run_codex_task(task_id: str, *, recovery: bool = False) -> None:
             raise RuntimeError(diagnostic or f"Codex CLI exited with {return_code}.")
 
         artifacts = _collect_artifacts(workspace, before)
+        git_result: dict[str, Any] = {}
+        if git_info:
+            try:
+                git_result = _commit_worktree(settings, git_info, workspace, prompt)
+            except Exception as exc:  # noqa: BLE001 - the Codex run succeeded; report it
+                git_result = {**git_info, "error": str(exc)[:2000]}
+            final_text = (final_text + _git_summary_text(git_result)).strip()
         with Session(engine) as db:
             task = db.get(A2ATaskRun, task_id)
             if task is None:
                 return
             task.status = "completed"
             task.artifacts_json = artifacts
-            task.result_json = {"text": final_text, "artifacts": artifacts}
+            task.result_json = {
+                "text": final_text,
+                "artifacts": artifacts,
+                **({"git": git_result} if git_result else {}),
+            }
             task.finished_at = utc_now()
             task.updated_at = utc_now()
             db.add(task)
@@ -604,12 +638,42 @@ def _task_payload(task: A2ATaskRun, *, request: Request | None = None) -> dict[s
                 "parts": [{"file": file_data}],
             }
         )
-    return {
+    payload: dict[str, Any] = {
         "id": task.remote_task_id,
         "contextId": task.context_id,
         "status": status,
         "artifacts": artifacts,
     }
+    git_result = task.result_json.get("git") if isinstance(task.result_json, dict) else None
+    if isinstance(git_result, dict) and git_result:
+        payload["metadata"] = {"staffdeck_git": _compact_git_result(git_result)}
+    return payload
+
+
+def _compact_git_result(git_result: dict[str, Any]) -> dict[str, Any]:
+    """Structured git outcome for A2A clients; the diff is clipped to keep payloads small."""
+    keys = (
+        "repo",
+        "branch",
+        "base",
+        "base_commit",
+        "upstream",
+        "commit",
+        "committed",
+        "diff_stat",
+        "error",
+    )
+    compact = {key: git_result[key] for key in keys if key in git_result}
+    files = git_result.get("files")
+    if isinstance(files, list):
+        compact["files"] = [str(item) for item in files[:200]]
+    diff = str(git_result.get("diff") or "")
+    if diff:
+        compact["diff"] = diff[:_GIT_SUMMARY_DIFF_LIMIT]
+        compact["diff_truncated"] = bool(
+            len(diff) > _GIT_SUMMARY_DIFF_LIMIT or git_result.get("diff_truncated")
+        )
+    return compact
 
 
 def _status_update(task: A2ATaskRun, state: str) -> dict[str, Any]:
@@ -632,11 +696,13 @@ def _message_text(message: dict[str, Any]) -> str:
     return "\n".join(texts).strip()
 
 
-def _materialize_message_files(message: dict[str, Any], workspace: Path) -> list[str]:
+def _materialize_message_files(
+    message: dict[str, Any], workspace: Path, *, subdir: str = "attachments"
+) -> list[str]:
     import base64
 
     written: list[str] = []
-    target_root = workspace / "attachments"
+    target_root = workspace / subdir
     for index, part in enumerate(message.get("parts") or [], start=1):
         if not isinstance(part, dict) or not isinstance(part.get("file"), dict):
             continue
@@ -658,6 +724,264 @@ def _materialize_message_files(message: dict[str, Any], workspace: Path) -> list
         target.write_bytes(content)
         written.append(target.relative_to(workspace).as_posix())
     return written
+
+
+_GIT_ATTACHMENT_DIR = ".staffdeck/attachments"
+_GIT_EXCLUDE_PATHSPEC = ":(exclude).staffdeck"
+_GIT_TIMEOUT_SECONDS = 120
+_GIT_DIFF_LIMIT = 20_000
+_GIT_SUMMARY_DIFF_LIMIT = 6_000
+_GIT_AUTHOR_NAME = "StaffDeck Codex"
+_GIT_AUTHOR_EMAIL = "codex-a2a@staffdeck.invalid"
+_WORK_KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_COMMIT_RE = re.compile(r"[0-9a-fA-F]{7,64}")
+
+
+def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": _GIT_AUTHOR_NAME,
+        "GIT_AUTHOR_EMAIL": _GIT_AUTHOR_EMAIL,
+        "GIT_COMMITTER_NAME": _GIT_AUTHOR_NAME,
+        "GIT_COMMITTER_EMAIL": _GIT_AUTHOR_EMAIL,
+    }
+    completed = subprocess.run(
+        ["git", *args],
+        check=False,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=_GIT_TIMEOUT_SECONDS,
+        env=env,
+    )
+    if check and completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise RuntimeError(f"git {args[0]} failed: {detail[:500]}")
+    return completed
+
+
+def _message_work_key(message: dict[str, Any]) -> str:
+    """Stable key for reusing one worktree across rework of the same member task."""
+    metadata = message.get("metadata")
+    if not isinstance(metadata, dict):
+        return ""
+    for name in ("staffdeck_work_key", "staffdeck_session_id"):
+        value = str(metadata.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _work_key_slug(key: str) -> str:
+    slug = _WORK_KEY_RE.sub("-", key).strip(".-_")
+    while ".." in slug:
+        slug = slug.replace("..", ".")
+    return slug[:80].rstrip(".-_") or uuid.uuid4().hex
+
+
+def _prepare_git_worktree(
+    settings: Any,
+    workspace_root: Path,
+    key: str,
+    upstream: list[dict[str, Any]] | None = None,
+) -> tuple[Path, dict[str, str]]:
+    repo = Path(settings.codex_a2a_git_repo).expanduser().resolve()
+    if _git(repo, "rev-parse", "--is-inside-work-tree", check=False).returncode != 0:
+        raise RuntimeError("CODEX_A2A_GIT_REPO is not a git repository.")
+    slug = _work_key_slug(key)
+    prefix = settings.codex_a2a_git_branch_prefix or ""
+    branch = f"{prefix}{slug}"
+    if _git(repo, "check-ref-format", "--branch", branch, check=False).returncode != 0:
+        raise RuntimeError(f"Invalid worktree branch name: {branch}")
+    base_ref = settings.codex_a2a_git_base.strip() or "HEAD"
+    base_commit = _git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}").stdout.strip()
+    workspace = (workspace_root / "worktrees" / slug).resolve()
+    start_key = f"branch.{branch}.staffdeckstart"
+    upstream_key = f"branch.{branch}.staffdeckupstream"
+    if (workspace / ".git").exists():
+        current = _git(workspace, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        if current != branch:
+            raise RuntimeError(f"Worktree {workspace} is on {current}, expected {branch}.")
+    else:
+        workspace.parent.mkdir(parents=True, exist_ok=True)
+        _git(repo, "worktree", "prune")
+        branch_exists = (
+            _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
+            .returncode
+            == 0
+        )
+        if branch_exists:
+            # Rework keeps building on the existing branch; upstream is fixed at creation.
+            _git(repo, "worktree", "add", str(workspace), branch)
+        else:
+            upstream_commits = _resolve_upstream_commits(repo, upstream or [])
+            start = upstream_commits[0][1] if upstream_commits else base_commit
+            _git(repo, "worktree", "add", "-b", branch, str(workspace), start)
+            if upstream_commits:
+                _merge_upstream(repo, workspace, branch, upstream_commits[1:])
+                # Remember where this task's own work starts, so its diff excludes the
+                # upstream tasks' code even after rework recreates the worktree.
+                head = _git(workspace, "rev-parse", "HEAD").stdout.strip()
+                _git(repo, "config", start_key, head)
+                _git(repo, "config", upstream_key, ",".join(name for name, _ in upstream_commits))
+    recorded_start = _git(repo, "config", "--get", start_key, check=False).stdout.strip()
+    upstream_names = _git(repo, "config", "--get", upstream_key, check=False).stdout.strip()
+    if recorded_start:
+        start_commit = recorded_start
+    else:
+        merge_base = _git(workspace, "merge-base", base_commit, "HEAD", check=False).stdout.strip()
+        start_commit = merge_base or base_commit
+    info = {
+        "repo": str(repo),
+        "branch": branch,
+        "base": upstream_names or base_ref,
+        "base_commit": start_commit,
+        "work_key": slug,
+    }
+    if upstream_names:
+        info["upstream"] = upstream_names
+    return workspace, info
+
+
+def _message_upstream(message: dict[str, Any]) -> list[dict[str, Any]]:
+    """Finished upstream tasks' git results that a dependent task should build on."""
+    metadata = message.get("metadata")
+    upstream = metadata.get("staffdeck_git_upstream") if isinstance(metadata, dict) else None
+    if not isinstance(upstream, list):
+        return []
+    return [item for item in upstream if isinstance(item, dict)]
+
+
+def _resolve_upstream_commits(
+    repo: Path, upstream: list[dict[str, Any]]
+) -> list[tuple[str, str]]:
+    resolved: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in upstream:
+        commit = str(item.get("commit") or "").strip()
+        if not commit:
+            continue
+        if not _COMMIT_RE.fullmatch(commit):
+            raise RuntimeError("Upstream commit must be a hex object id.")
+        found = _git(repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", check=False)
+        if found.returncode != 0:
+            raise RuntimeError(f"Upstream commit {commit[:12]} is not in CODEX_A2A_GIT_REPO.")
+        sha = found.stdout.strip()
+        if sha in seen:
+            continue
+        seen.add(sha)
+        name = str(item.get("branch") or "").strip() or sha[:12]
+        resolved.append((name, sha))
+    return resolved
+
+
+def _merge_upstream(
+    repo: Path, workspace: Path, branch: str, others: list[tuple[str, str]]
+) -> None:
+    """Merge the remaining upstream commits; on conflict, drop the half-made branch."""
+    try:
+        for name, commit in others:
+            merged = _git(
+                workspace,
+                "merge",
+                "--no-ff",
+                "--no-edit",
+                "--no-verify",
+                "--no-gpg-sign",
+                "-m",
+                f"chore(codex): merge upstream {name}",
+                commit,
+                check=False,
+            )
+            if merged.returncode != 0:
+                _git(workspace, "merge", "--abort", check=False)
+                raise RuntimeError(
+                    f"Upstream branches conflict when merging {name}; "
+                    "resolve them before starting this task."
+                )
+    except RuntimeError:
+        _git(repo, "worktree", "remove", "--force", str(workspace), check=False)
+        _git(repo, "branch", "-D", branch, check=False)
+        raise
+
+
+def _ensure_workspace_idle(workspace: Path) -> None:
+    """A worktree is shared across rework, so only one Codex run may use it at a time."""
+    target = str(workspace)
+    with Session(engine) as db:
+        active = db.exec(
+            select(A2ATaskRun).where(
+                A2ATaskRun.direction == "server",
+                A2ATaskRun.status.not_in(sorted(_TERMINAL)),
+            )
+        ).all()
+    if any(str((task.request_json or {}).get("workspace") or "") == target for task in active):
+        raise RuntimeError("Another Codex task is still running in this worktree.")
+
+
+def _commit_worktree(
+    settings: Any, git_info: dict[str, str], workspace: Path, prompt: str
+) -> dict[str, Any]:
+    del settings  # identity and limits are fixed; kept for a uniform helper signature
+    _git(workspace, "add", "-A", "--", ".", _GIT_EXCLUDE_PATHSPEC)
+    has_changes = _git(workspace, "diff", "--cached", "--quiet", check=False).returncode == 1
+    if has_changes:
+        subject = (prompt.strip().splitlines() or ["update"])[0].strip()[:60] or "update"
+        _git(
+            workspace,
+            "commit",
+            "--no-verify",
+            "--no-gpg-sign",
+            "-m",
+            f"chore(codex): {subject}",
+            "-m",
+            f"StaffDeck work key: {git_info.get('work_key', '')}",
+        )
+    head = _git(workspace, "rev-parse", "HEAD").stdout.strip()
+    base_commit = git_info.get("base_commit") or head
+    diff_stat = _git(workspace, "diff", "--stat", base_commit, head).stdout.strip()
+    files = [
+        line
+        for line in _git(workspace, "diff", "--name-only", base_commit, head).stdout.splitlines()
+        if line.strip()
+    ]
+    diff = _git(workspace, "diff", base_commit, head).stdout
+    return {
+        **git_info,
+        "commit": head,
+        "committed": has_changes,
+        "files": files,
+        "diff_stat": diff_stat,
+        "diff": diff[:_GIT_DIFF_LIMIT],
+        "diff_truncated": len(diff) > _GIT_DIFF_LIMIT,
+    }
+
+
+def _git_summary_text(git_result: dict[str, Any]) -> str:
+    branch = git_result.get("branch") or ""
+    if git_result.get("error"):
+        return f"\n\n[git] 分支 {branch} 提交失败：{git_result['error']}"
+    commit = str(git_result.get("commit") or "")[:12]
+    lines = [
+        "",
+        "",
+        f"[git] 分支 {branch} · 提交 {commit} · 基线 {git_result.get('base', '')}",
+    ]
+    if not git_result.get("committed"):
+        lines.append("本次运行没有新的代码改动。")
+    diff_stat = str(git_result.get("diff_stat") or "").strip()
+    if diff_stat:
+        lines.extend(["改动统计（相对基线）：", "```", diff_stat, "```"])
+    diff = str(git_result.get("diff") or "")
+    if diff:
+        clipped = diff[:_GIT_SUMMARY_DIFF_LIMIT]
+        lines.extend(["```diff", clipped.rstrip(), "```"])
+        if len(diff) > len(clipped) or git_result.get("diff_truncated"):
+            lines.append("（diff 已截断，完整改动请查看分支。）")
+    return "\n".join(lines)
 
 
 def _codex_session_id(event: dict[str, Any]) -> str | None:
