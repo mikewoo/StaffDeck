@@ -2260,15 +2260,6 @@ def test_confirm_plan_dispatches_draft_once(monkeypatch: pytest.MonkeyPatch) -> 
         assert len(_wakes(db, "task_assigned")) == 1
 
 
-def _task_event_types(db: Session, task_id: str) -> list[str]:
-    return [
-        event.event_type
-        for event in db.exec(
-            select(TeamTaskEvent).where(TeamTaskEvent.task_id == task_id)
-        ).all()
-    ]
-
-
 def test_stage_confirmation_holds_member_output_until_user_confirms(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2296,7 +2287,7 @@ def test_stage_confirmation_holds_member_output_until_user_confirms(
         db.refresh(run)
         assert task.status == "awaiting_confirmation"
         assert run.status == "running"
-        assert "task_awaiting_confirmation" in _task_event_types(db, task.id)
+        assert "task_awaiting_confirmation" in _task_event_types(db, task)
         assert _wakes(db, "team_synthesis") == []
         assert started == []
 
@@ -2313,7 +2304,7 @@ def test_stage_confirmation_holds_member_output_until_user_confirms(
         db.refresh(run)
         assert task.review_json["stage_comment"] == "接口符合预期"
         assert task.review_json["stage_confirmed_by_user_id"] == "user_admin"
-        assert "stage_confirmed" in _task_event_types(db, task.id)
+        assert "stage_confirmed" in _task_event_types(db, task)
         assert run.status == "synthesizing"
         synthesis_wakes = _wakes(db, "team_synthesis")
         assert len(synthesis_wakes) == 1
@@ -2433,7 +2424,7 @@ def test_cancel_pending_task_fails_queued_wakes_and_blocks_dependents(
             admin,
         )
         assert cancelled.status == "cancelled"
-        assert "task_cancelled" in _task_event_types(db, task.id)
+        assert "task_cancelled" in _task_event_types(db, task)
         db.refresh(wake)
         assert wake.status == "failed"
         assert wake.error == "cancelled"
@@ -2441,7 +2432,7 @@ def test_cancel_pending_task_fails_queued_wakes_and_blocks_dependents(
         # cancelled 对 all_succeeded 依赖不是成功:下游升级为依赖失败
         db.refresh(dependent)
         assert dependent.status == "escalated"
-        assert "task_dependency_failed" in _task_event_types(db, dependent.id)
+        assert "task_dependency_failed" in _task_event_types(db, dependent)
         db.refresh(run)
         assert run.status == "synthesizing"
 
