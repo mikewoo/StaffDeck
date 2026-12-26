@@ -135,8 +135,13 @@ def _make_task(db: Session, team: Team, *, status: str = "pending") -> TeamTask:
 def _stub_start_wakeup(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """把异步唤醒改成同步收集,避免测试里真的起线程。"""
     started: list[str] = []
-    monkeypatch.setattr(wakeup, "start_wakeup_async", started.append)
-    monkeypatch.setattr(teams_api, "start_wakeup_async", started.append)
+
+    def fake_start(wake_event_id: str, *, db: object) -> bool:
+        started.append(wake_event_id)
+        return True
+
+    monkeypatch.setattr(wakeup, "start_wakeup_async", fake_start)
+    monkeypatch.setattr(teams_api, "start_wakeup_async", fake_start)
     return started
 
 
@@ -530,6 +535,131 @@ def test_tl_chat_blocks_dependent_tasks_until_predecessor_completes(
             if item.payload_json.get("task_id") == dependent.id
         ]
         assert len(wakes) == 1
+
+
+def _make_dependent(
+    db: Session, team: Team, sources: list[TeamTask], *, title: str = "下游任务"
+) -> TeamTask:
+    task = TeamTask(
+        team_id=team.id,
+        tenant_id=team.tenant_id,
+        title=title,
+        status="blocked",
+        created_by_user_id="user_admin",
+        created_by_tl=True,
+        assignee_agent_id="agent_worker",
+        depends_on_task_ids_json=[item.id for item in sources],
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def _task_event_types(db: Session, task: TeamTask) -> list[str]:
+    rows = db.exec(select(TeamTaskEvent).where(TeamTaskEvent.task_id == task.id)).all()
+    return [row.event_type for row in rows]
+
+
+def _wakes_for(db: Session, task: TeamTask) -> list[TeamWakeEvent]:
+    return [
+        item
+        for item in db.exec(select(TeamWakeEvent)).all()
+        if item.payload_json.get("task_id") == task.id
+    ]
+
+
+def _override(db: Session, team: Team, task: TeamTask, verdict: str) -> None:
+    teams_api.override_task_review(
+        team.id,
+        task.id,
+        ReviewOverrideRequest(tenant_id="tenant_demo", verdict=verdict),
+        db,
+        _admin_user(),
+    )
+
+
+def test_dependency_failed_task_activates_when_predecessor_is_overridden_to_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        started = _stub_start_wakeup(monkeypatch)
+        source = _make_task(db, team, status="escalated")
+        dependent = _make_dependent(db, team, [source])
+        wakeup.activate_ready_tasks(db, team)
+        db.refresh(dependent)
+        assert dependent.status == "escalated"
+
+        _override(db, team, source, "approve")
+        db.refresh(dependent)
+
+        assert dependent.status == "pending"
+        assert "task_dependency_recovered" in _task_event_types(db, dependent)
+        wakes = _wakes_for(db, dependent)
+        assert len(wakes) == 1
+        assert started == [wakes[0].id]
+
+
+def test_dependency_failed_task_returns_to_blocked_when_predecessor_is_reworked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        started = _stub_start_wakeup(monkeypatch)
+        source = _make_task(db, team, status="escalated")
+        dependent = _make_dependent(db, team, [source])
+        wakeup.activate_ready_tasks(db, team)
+
+        _override(db, team, source, "rework")
+        db.refresh(source)
+        db.refresh(dependent)
+
+        assert source.status == "rework"
+        assert dependent.status == "blocked"
+        assert _wakes_for(db, dependent) == []
+        assert started == [wake.id for wake in _wakes_for(db, source)]
+
+
+def test_dependency_failed_recovery_cascades_down_the_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _stub_start_wakeup(monkeypatch)
+        first = _make_task(db, team, status="escalated")
+        second = _make_dependent(db, team, [first], title="第二步")
+        third = _make_dependent(db, team, [second], title="第三步")
+        wakeup.activate_ready_tasks(db, team)
+        db.refresh(second)
+        db.refresh(third)
+        assert (second.status, third.status) == ("escalated", "escalated")
+
+        _override(db, team, first, "approve")
+        db.refresh(second)
+        db.refresh(third)
+
+        assert second.status == "pending"
+        assert third.status == "blocked"
+
+
+def test_dependency_recovery_keeps_tasks_a_person_escalated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _stub_start_wakeup(monkeypatch)
+        source = _make_task(db, team, status="escalated")
+        dependent = _make_dependent(db, team, [source])
+        wakeup.activate_ready_tasks(db, team)
+        # 人在系统升级之后又亲自升级了一次：这已经是人的决定，不能被自动恢复。
+        _override(db, team, dependent, "escalate")
+
+        _override(db, team, source, "approve")
+        db.refresh(dependent)
+
+        assert dependent.status == "escalated"
+        assert "task_dependency_recovered" not in _task_event_types(db, dependent)
 
 
 def test_publish_team_planner_frames_persists_parallel_and_serial_dag(

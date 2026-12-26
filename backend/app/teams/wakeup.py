@@ -2807,13 +2807,64 @@ def process_tl_reply(
     return created
 
 
+def _recover_dependency_failed_tasks(db: Session, team: Team) -> bool:
+    """把只因依赖失败被系统升级的任务退回 blocked，交给后续求值重新判断。
+
+    前置任务被人改判为 done 或退回 rework 后，下游“不可满足”的结论就失效了。
+    只恢复最后一条审计仍是 task_dependency_failed 的任务；人在之后亲自处理过的
+    （改判、补充信息等）保持原状。
+    """
+    recovered = False
+    escalated = db.exec(
+        select(TeamTask).where(TeamTask.team_id == team.id, TeamTask.status == "escalated")
+    ).all()
+    for task in escalated:
+        if not task.depends_on_task_ids_json:
+            continue
+        latest = db.exec(
+            select(TeamTaskEvent)
+            .where(TeamTaskEvent.task_id == task.id)
+            .order_by(TeamTaskEvent.created_at.desc())  # type: ignore[attr-defined]
+        ).first()
+        if latest is None or latest.event_type != "task_dependency_failed":
+            continue
+        if task_activation_state(db, task) == "impossible":
+            continue
+        # 状态机里 escalated 没有出边（人工改判在 API 层审计直写）；这里同样直写并留审计。
+        previous = task.status
+        task.status = "blocked"
+        task.version += 1
+        task.updated_at = utc_now()
+        db.add(task)
+        record_task_event(
+            db,
+            team_id=task.team_id,
+            task_id=task.id,
+            actor_type="system",
+            actor_id=None,
+            event_type="task_dependency_recovered",
+            payload={
+                "from_status": previous,
+                "to_status": "blocked",
+                "depends_on_task_ids": list(task.depends_on_task_ids_json or []),
+            },
+        )
+        recovered = True
+    if recovered:
+        db.flush()
+    return recovered
+
+
 def activate_ready_tasks(db: Session, team: Team) -> list[TeamTask]:
-    """按固定点求值激活依赖图中的 ready 集合，并传播不可满足状态。"""
+    """按固定点求值激活依赖图中的 ready 集合，并传播不可满足状态。
+
+    每一轮先恢复依赖已不再失败的下游，再求 blocked 任务的 ready 集合。
+    """
     activated: list[TeamTask] = []
     wake_ids: list[str] = []
     bidding_tasks: list[TeamTask] = []
     while True:
-        changed = False
+        changed = _recover_dependency_failed_tasks(db, team)
         blocked = db.exec(
             select(TeamTask).where(TeamTask.team_id == team.id, TeamTask.status == "blocked")
         ).all()

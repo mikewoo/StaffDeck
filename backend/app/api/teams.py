@@ -1063,8 +1063,9 @@ def override_task_review(
     db.add(task)
     db.commit()
     db.refresh(task)
-    if target in {"done", "escalated"}:
-        activate_ready_tasks(db, team)
+    # 任一改判都可能改变下游依赖的结论：done 放行、escalated 传播失败、
+    # rework 让此前因它失败的下游回到等待。
+    activate_ready_tasks(db, team)
     if request.verdict == "rework" and task.assignee_agent_id:
         wake = enqueue_wake_event(
             db,
