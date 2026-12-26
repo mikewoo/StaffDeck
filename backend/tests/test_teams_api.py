@@ -1056,13 +1056,14 @@ def test_member_execution_report_then_tl_wake(monkeypatch: pytest.MonkeyPatch) -
         assert db.get(TeamWakeEvent, wake.id).status == "done"
 
 
-@pytest.mark.parametrize("concurrent_status", ["escalated", "in_progress"])
+@pytest.mark.parametrize("concurrent_status", ["escalated", "in_progress", "cancelled"])
 def test_member_start_does_not_overwrite_concurrent_status_change(
     monkeypatch: pytest.MonkeyPatch, concurrent_status: str
 ) -> None:
     """执行器读到 pending 之后，别人先提交了新状态：不覆盖，也不执行。
 
-    escalated 代表人或系统已升级；in_progress 代表同一任务的另一条唤醒已经开始执行。
+    escalated 代表人或系统已升级；in_progress 代表同一任务的另一条唤醒已经开始执行；
+    cancelled 代表取消（含删除故事时的批量取消）先提交，取消不能被覆盖。
     """
     with _test_session() as db:
         team = _seed_team(db)
