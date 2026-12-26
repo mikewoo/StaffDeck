@@ -27,6 +27,7 @@ import TeamCollaborationPanel, {
   mergeTeamChatTimeline,
   useTeamCollaborations,
 } from './TeamCollaborationPanel';
+import TeamGateCards from './TeamGateCards';
 
 export default function MessageList({
   chat,
@@ -59,12 +60,23 @@ export default function MessageList({
   const renderMessages = placeQueuedMessagesLast(displayedMessages);
   const teamCollaborations = useTeamCollaborations(chat.displayedTeam);
   const timelineEntries = mergeTeamChatTimeline(renderMessages, teamCollaborations);
+  const leaderAgentId = chat.displayedTeam?.members.find(
+    (member) => member.role === 'leader',
+  )?.agent_id;
+  const leaderSession = Boolean(
+    chat.displayedTeam
+    && leaderAgentId
+    && chat.currentSession?.agent_id === leaderAgentId,
+  );
 
   return (
     <div className={CHAT_MESSAGES_CLASS} ref={chatMessagesRef} onScroll={handleChatMessagesScroll}>
       {timelineEntries.length === 0 && (emptyState ?? <ChatEmptyState chat={chat} />)}
 
       <div className={CHAT_MESSAGE_STACK_CLASS}>
+        {leaderSession && chat.displayedTeam ? (
+          <TeamGateCards teamId={chat.displayedTeam.id} />
+        ) : null}
         {timelineEntries.map((entry) => {
           if (entry.kind === 'collaboration') {
             return chat.displayedTeam ? (

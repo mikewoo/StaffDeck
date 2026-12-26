@@ -42,6 +42,11 @@ from app.teams.schema import (
     TeamCreateRequest,
     TeamLeaderUpdateRequest,
     TeamMemberAddRequest,
+    TeamPlanConfirmRequest,
+    TeamStageConfirmRequest,
+    TeamStageReworkRequest,
+    TeamTaskCancelRequest,
+    TeamTaskCreateRequest,
     TeamTaskResumeRequest,
     TeamTLChatRequest,
     TeamUpdateRequest,
@@ -51,10 +56,14 @@ from app.teams.service import (
     add_member,
     apply_task_transition,
     create_team,
+    max_rework_rounds,
     parse_tl_review,
     parse_tl_task_assignments,
+    plan_approval_enabled,
     set_leader,
+    stage_confirmation_enabled,
     task_activation_state,
+    team_run_review_enabled,
 )
 from app.teams.wakeup import (
     claim_wake_event,
@@ -135,8 +144,13 @@ def _make_task(db: Session, team: Team, *, status: str = "pending") -> TeamTask:
 def _stub_start_wakeup(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """把异步唤醒改成同步收集,避免测试里真的起线程。"""
     started: list[str] = []
-    monkeypatch.setattr(wakeup, "start_wakeup_async", started.append)
-    monkeypatch.setattr(teams_api, "start_wakeup_async", started.append)
+
+    def fake_start(wake_event_id: str, *, db: object) -> bool:
+        started.append(wake_event_id)
+        return True
+
+    monkeypatch.setattr(wakeup, "start_wakeup_async", fake_start)
+    monkeypatch.setattr(teams_api, "start_wakeup_async", fake_start)
     return started
 
 
@@ -598,6 +612,7 @@ def test_publish_team_planner_frames_persists_parallel_and_serial_dag(
         assert wakes[0].payload_json == {
             "task_id": tasks[0].id,
             "team_run_id": run.id,
+            "_runtime_context": {"actor_id": "user_admin", "binding": None},
         }
         assert started == [wakes[0].id]
 
@@ -642,6 +657,38 @@ def test_member_task_message_includes_completed_dependency_outputs() -> None:
         assert "已找到采购制度第三版" in message
         assert "采购制度" in message
         assert "results/policy.md" in message
+
+
+def test_member_task_message_carries_stage_confirmation_comment() -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        source = _make_task(db, team, status="done")
+        source.report_json = {"full_reply": "需求文档已提交。"}
+        source.review_json = {
+            "verdict": "approve",
+            "stage_comment": "设计阶段请明确撇号如何切分",
+        }
+        silent = _make_task(db, team, status="done")
+        silent.report_json = {"full_reply": "术语表已整理。"}
+        silent.review_json = {"verdict": "approve", "stage_comment": "   "}
+        db.add(source)
+        db.add(silent)
+        db.commit()
+        dependent = TeamTask(
+            team_id=team.id,
+            tenant_id=team.tenant_id,
+            title="编写设计文档",
+            status="blocked",
+            assignee_agent_id="agent_worker",
+            depends_on_task_ids_json=[source.id, silent.id],
+        )
+        db.add(dependent)
+        db.commit()
+
+        message = wakeup.build_member_task_message(db, team, dependent, rework=False)
+
+        assert "人工确认意见(请在本任务中落实):设计阶段请明确撇号如何切分" in message
+        assert message.count("人工确认意见") == 1
 
 
 def test_team_progress_message_updates_after_each_member_result() -> None:
@@ -972,7 +1019,10 @@ def test_planner_member_completion_skips_review_and_enqueues_one_synthesis(
             select(TeamWakeEvent).where(TeamWakeEvent.trigger_type == "team_synthesis")
         ).all()
         assert len(synthesis_wakes) == 1
-        assert synthesis_wakes[0].payload_json == {"team_run_id": run.id}
+        assert synthesis_wakes[0].payload_json == {
+            "team_run_id": run.id,
+            "_runtime_context": {"actor_id": "user_admin", "binding": None},
+        }
         assert started == [synthesis_wakes[0].id]
         assert wakeup.maybe_enqueue_team_synthesis(db, team, run.id) is None
         assert len(
@@ -980,6 +1030,221 @@ def test_planner_member_completion_skips_review_and_enqueues_one_synthesis(
                 select(TeamWakeEvent).where(TeamWakeEvent.trigger_type == "team_synthesis")
             ).all()
         ) == 1
+
+
+def _seed_team_run_task(db: Session, team: Team, *, status: str = "pending") -> tuple[TeamRun, TeamTask]:
+    """建一个 TL 规划的 team_run 及其单个成员任务(含 TL 会话与进度消息)。"""
+    tl_session = ChatSession(
+        id="session-review-tl",
+        tenant_id=team.tenant_id,
+        user_id="user_admin",
+        agent_id="agent_tl",
+        team_id=team.id,
+        title=f"团队 {team.name} · TL 对话",
+    )
+    run = TeamRun(
+        id="team-run-review",
+        team_id=team.id,
+        tenant_id=team.tenant_id,
+        tl_session_id=tl_session.id,
+        source_turn_id="source-turn-review",
+        created_by_user_id="user_admin",
+        status="running",
+    )
+    task = TeamTask(
+        team_id=team.id,
+        tenant_id=team.tenant_id,
+        team_run_id=run.id,
+        source_turn_id=run.source_turn_id,
+        title="实现登录接口",
+        status=status,
+        created_by_user_id="user_admin",
+        created_by_tl=True,
+        assignee_agent_id="agent_worker",
+    )
+    progress_message = Message(
+        id="message-team-review-progress",
+        tenant_id=team.tenant_id,
+        session_id=tl_session.id,
+        role="assistant",
+        content="已完成 1 个团队任务的拆分与派发。",
+        metadata_json={
+            "team_run_id": run.id,
+            "team_progress": {
+                "phase": "collecting",
+                "completed_tasks": 0,
+                "total_tasks": 1,
+                "status_text": "正在等待成员回复",
+            },
+        },
+    )
+    db.add(tl_session)
+    db.add(run)
+    db.add(task)
+    db.add(progress_message)
+    db.commit()
+    db.refresh(task)
+    return run, task
+
+
+def _enable_team_run_review(db: Session, team: Team, **extra: object) -> None:
+    team.config_json = {**(team.config_json or {}), "team_run_review": True, **extra}
+    db.add(team)
+    db.commit()
+
+
+def _wakes(db: Session, trigger_type: str) -> list[TeamWakeEvent]:
+    return list(
+        db.exec(select(TeamWakeEvent).where(TeamWakeEvent.trigger_type == trigger_type)).all()
+    )
+
+
+def test_team_run_review_config_parsing() -> None:
+    def team_with(config: object) -> Team:
+        return Team(tenant_id="tenant_demo", name="t", owner_user_id="u", config_json=config)
+
+    assert team_run_review_enabled(team_with({})) is False
+    assert team_run_review_enabled(team_with(None)) is False
+    assert team_run_review_enabled(team_with({"team_run_review": True})) is True
+    assert team_run_review_enabled(team_with({"team_run_review": "on"})) is True
+    assert team_run_review_enabled(team_with({"team_run_review": "false"})) is False
+    assert team_run_review_enabled(team_with({"team_run_review": 1})) is False
+    assert max_rework_rounds(team_with({})) == 2
+    assert max_rework_rounds(team_with({"max_rework_rounds": "3"})) == 3
+    assert max_rework_rounds(team_with({"max_rework_rounds": -1})) == 0
+    assert max_rework_rounds(team_with({"max_rework_rounds": "abc"})) == 2
+
+
+def test_team_run_review_routes_member_completion_through_tl_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_team_run_review(db, team)
+        run, task = _seed_team_run_task(db, team)
+        wake = enqueue_wake_event(
+            db,
+            team=team,
+            target_agent_id="agent_worker",
+            trigger_type="task_assigned",
+            payload={"task_id": task.id, "team_run_id": run.id},
+        )
+        db.commit()
+        started = _stub_start_wakeup(monkeypatch)
+        monkeypatch.setattr(wakeup, "run_agent_turn", lambda *args, **kwargs: "登录接口已实现")
+        monkeypatch.setattr(wakeup, "_team_harness_outcome", lambda *args, **kwargs: "completed")
+
+        assert claim_wake_event(db, wake.id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, wake.id))
+
+        # 开启验收后成员完成只进 review,交给 TL,不提前汇总
+        db.refresh(task)
+        db.refresh(run)
+        assert task.status == "review"
+        assert run.status == "running"
+        report_wakes = _wakes(db, "task_report")
+        assert len(report_wakes) == 1
+        assert report_wakes[0].target_agent_id == "agent_tl"
+        assert _wakes(db, "team_synthesis") == []
+        assert started == [report_wakes[0].id]
+
+        approve = '```json\n{"team_review": {"verdict": "approve", "comment": "符合要求"}}\n```'
+        monkeypatch.setattr(wakeup, "run_agent_turn", lambda *args, **kwargs: approve)
+        assert claim_wake_event(db, report_wakes[0].id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, report_wakes[0].id))
+
+        # TL 通过后任务 done,run 进入汇总且只汇总一次
+        db.refresh(task)
+        db.refresh(run)
+        assert task.status == "done"
+        assert task.review_json["verdict"] == "approve"
+        assert run.status == "synthesizing"
+        synthesis_wakes = _wakes(db, "team_synthesis")
+        assert len(synthesis_wakes) == 1
+        assert started == [report_wakes[0].id, synthesis_wakes[0].id]
+
+
+def test_team_run_review_rework_keeps_run_collecting(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_team_run_review(db, team)
+        run, task = _seed_team_run_task(db, team, status="review")
+        task.report_json = {"summary": "报告", "full_reply": "报告全文"}
+        db.add(task)
+        wake = enqueue_wake_event(
+            db, team=team, target_agent_id="agent_tl",
+            trigger_type="task_report", payload={"task_id": task.id},
+        )
+        db.commit()
+        started = _stub_start_wakeup(monkeypatch)
+        rework = '```json\n{"team_review": {"verdict": "rework", "comment": "缺少单测"}}\n```'
+        monkeypatch.setattr(wakeup, "run_agent_turn", lambda *args, **kwargs: rework)
+
+        assert claim_wake_event(db, wake.id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, wake.id))
+
+        db.refresh(task)
+        db.refresh(run)
+        assert task.status == "rework"
+        assert run.status == "running"
+        rework_wakes = _wakes(db, "task_rework")
+        assert len(rework_wakes) == 1
+        assert rework_wakes[0].target_agent_id == "agent_worker"
+        assert started == [rework_wakes[0].id]
+        assert _wakes(db, "team_synthesis") == []
+
+
+def test_tl_rework_beyond_limit_escalates_and_unblocks_synthesis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_team_run_review(db, team, max_rework_rounds=2)
+        run, task = _seed_team_run_task(db, team, status="review")
+        task.report_json = {"summary": "报告", "full_reply": "报告全文"}
+        db.add(task)
+        for _ in range(2):
+            db.add(
+                TeamTaskEvent(
+                    task_id=task.id,
+                    team_id=team.id,
+                    actor_type="agent",
+                    actor_id="agent_tl",
+                    event_type="tl_review_rework",
+                )
+            )
+        wake = enqueue_wake_event(
+            db, team=team, target_agent_id="agent_tl",
+            trigger_type="task_report", payload={"task_id": task.id},
+        )
+        db.commit()
+        started = _stub_start_wakeup(monkeypatch)
+        rework = '```json\n{"team_review": {"verdict": "rework", "comment": "还是不行"}}\n```'
+        monkeypatch.setattr(wakeup, "run_agent_turn", lambda *args, **kwargs: rework)
+
+        assert claim_wake_event(db, wake.id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, wake.id))
+
+        # 第 3 次返工超过上限:升级给人,不再唤醒成员,run 的汇总不再被卡住
+        db.refresh(task)
+        db.refresh(run)
+        assert task.status == "escalated"
+        assert task.review_json["verdict"] == "escalate"
+        assert task.review_json["comment"] == "还是不行"
+        assert task.review_json["rework_limit_reached"] is True
+        assert _wakes(db, "task_rework") == []
+        escalate_event = db.exec(
+            select(TeamTaskEvent).where(
+                TeamTaskEvent.task_id == task.id,
+                TeamTaskEvent.event_type == "tl_review_escalate",
+            )
+        ).one()
+        assert escalate_event.payload_json["reason"] == "返工次数超限"
+        assert escalate_event.payload_json["max_rework_rounds"] == 2
+        assert run.status == "synthesizing"
+        synthesis_wakes = _wakes(db, "team_synthesis")
+        assert len(synthesis_wakes) == 1
+        assert started == [synthesis_wakes[0].id]
 
 
 def test_team_synthesis_publishes_final_answer_on_original_tl_session(
@@ -1536,7 +1801,7 @@ def test_dispatches_abandoned_pending_wake_once(monkeypatch: pytest.MonkeyPatch)
         db.add(wake)
         db.commit()
         started: list[str] = []
-        monkeypatch.setattr(wakeup, "start_wakeup_async", lambda wake_id: started.append(wake_id) or True)
+        monkeypatch.setattr(wakeup, "start_wakeup_async", lambda wake_id, *, db: started.append(wake_id) or True)
 
         dispatched = dispatch_pending_wake_events(db, now=utc_now(), grace_seconds=5)
 
@@ -1706,3 +1971,828 @@ def test_list_tasks_filter_by_status() -> None:
         with pytest.raises(HTTPException) as exc_info:
             teams_api.list_team_tasks(team.id, "tenant_demo", "nonsense", db, admin)
         assert exc_info.value.status_code == 400
+
+
+# ---------- 人工关口:计划确认 / 阶段确认 / 取消 ----------
+
+
+def _enable_gates(db: Session, team: Team, **flags: object) -> None:
+    team.config_json = {**(team.config_json or {}), **flags}
+    db.add(team)
+    db.commit()
+
+
+def _gate_tl_session(db: Session, team: Team) -> ChatSession:
+    session = ChatSession(
+        id="session-gate-tl",
+        tenant_id=team.tenant_id,
+        user_id="user_admin",
+        agent_id="agent_tl",
+        team_id=team.id,
+        title=f"团队 {team.name} · TL 对话",
+    )
+    db.add(session)
+    db.commit()
+    return session
+
+
+def _gate_frames(analyze_intent: str = "分析制度差异") -> list[PlannedTaskFrame]:
+    return [
+        PlannedTaskFrame(
+            task_id="collect",
+            kind="conversation",
+            user_intent="收集制度资料",
+            requirements=["检索并整理制度原文"],
+            execution_target="team_member",
+            assignee_agent_id="agent_worker",
+        ),
+        PlannedTaskFrame(
+            task_id="analyze",
+            kind="conversation",
+            user_intent=analyze_intent,
+            requirements=["基于资料给出差异分析"],
+            depends_on_task_ids=["collect"],
+            execution_target="team_member",
+            assignee_agent_id="agent_worker2",
+        ),
+    ]
+
+
+def _publish_gate_plan(
+    db: Session,
+    team: Team,
+    session: ChatSession,
+    source_turn_id: str,
+    frames: list[PlannedTaskFrame] | None = None,
+) -> wakeup.TeamPlanPublishResult | None:
+    return wakeup.publish_team_planner_frames(
+        db,
+        team=team,
+        session=session,
+        source_turn_id=source_turn_id,
+        created_by_user_id="user_admin",
+        frames=frames or _gate_frames(),
+    )
+
+
+def _run_tasks(db: Session, run_id: str) -> list[TeamTask]:
+    return list(
+        db.exec(
+            select(TeamTask).where(TeamTask.team_run_id == run_id).order_by(TeamTask.created_at)
+        ).all()
+    )
+
+
+def test_gate_config_flags_default_off() -> None:
+    def team_with(config: object) -> Team:
+        return Team(tenant_id="tenant_demo", name="t", owner_user_id="u", config_json=config)
+
+    assert plan_approval_enabled(team_with({})) is False
+    assert stage_confirmation_enabled(team_with(None)) is False
+    assert plan_approval_enabled(team_with({"plan_approval": "on"})) is True
+    assert stage_confirmation_enabled(team_with({"stage_confirmation": True})) is True
+    assert stage_confirmation_enabled(team_with({"stage_confirmation": "no"})) is False
+
+
+def test_plan_approval_publishes_draft_and_new_version_supersedes_old(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        add_member(db, team, agent_id="agent_worker2")
+        _enable_gates(db, team, plan_approval=True)
+        started = _stub_start_wakeup(monkeypatch)
+        session = _gate_tl_session(db, team)
+
+        first = _publish_gate_plan(db, team, session, "turn-v1")
+        assert first is not None and first.draft is True
+        run_v1 = db.get(TeamRun, first.run_id)
+        assert run_v1 is not None and run_v1.status == "awaiting_approval"
+        tasks_v1 = _run_tasks(db, run_v1.id)
+        assert [task.status for task in tasks_v1] == ["draft", "draft"]
+        assert tasks_v1[1].depends_on_task_ids_json == [tasks_v1[0].id]
+        # 草案既不派发也不汇总
+        assert db.exec(select(TeamWakeEvent)).all() == []
+        assert started == []
+        assert wakeup.maybe_enqueue_team_synthesis(db, team, run_v1.id) is None
+
+        context = wakeup.build_team_planner_context(db, team, tl_session_id=session.id)
+        assert context.draft_plan is not None
+        assert context.draft_plan.run_id == run_v1.id
+        assert context.draft_plan.version == 1
+        assert [item.task_id for item in context.draft_plan.tasks] == [t.id for t in tasks_v1]
+        assert wakeup.build_team_planner_context(db, team).draft_plan is None
+
+        second = _publish_gate_plan(
+            db, team, session, "turn-v2", _gate_frames("按部门对比制度差异")
+        )
+        assert second is not None and second.draft is True
+        assert second.superseded_run_ids == (run_v1.id,)
+        db.refresh(run_v1)
+        assert run_v1.status == "superseded"
+        assert [task.status for task in _run_tasks(db, run_v1.id)] == ["cancelled", "cancelled"]
+        assert [task.status for task in _run_tasks(db, second.run_id)] == ["draft", "draft"]
+        context = wakeup.build_team_planner_context(db, team, tl_session_id=session.id)
+        assert context.draft_plan is not None
+        assert context.draft_plan.run_id == second.run_id
+        assert context.draft_plan.version == 2
+        assert db.exec(select(TeamWakeEvent)).all() == []
+
+
+def test_confirm_plan_dispatches_draft_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        add_member(db, team, agent_id="agent_worker2")
+        _enable_gates(db, team, plan_approval=True)
+        started = _stub_start_wakeup(monkeypatch)
+        session = _gate_tl_session(db, team)
+        result = _publish_gate_plan(db, team, session, "turn-confirm")
+        assert result is not None
+        request = TeamPlanConfirmRequest(tenant_id="tenant_demo")
+
+        with pytest.raises(HTTPException) as exc_info:
+            teams_api.confirm_team_plan_endpoint(
+                team.id, result.run_id, request, db, _member_user()
+            )
+        assert exc_info.value.status_code == 403
+
+        response = teams_api.confirm_team_plan_endpoint(
+            team.id, result.run_id, request, db, _admin_user()
+        )
+        assert response.status == "running"
+        assert [task.status for task in response.tasks] == ["pending", "blocked"]
+        wakes = _wakes(db, "task_assigned")
+        assert len(wakes) == 1
+        assert wakes[0].target_agent_id == "agent_worker"
+        assert wakes[0].payload_json["task_id"] == response.tasks[0].id
+        assert started == [wakes[0].id]
+
+        with pytest.raises(HTTPException) as exc_info:
+            teams_api.confirm_team_plan_endpoint(
+                team.id, result.run_id, request, db, _admin_user()
+            )
+        assert exc_info.value.status_code == 409
+        assert len(_wakes(db, "task_assigned")) == 1
+
+
+def _task_event_types(db: Session, task_id: str) -> list[str]:
+    return [
+        event.event_type
+        for event in db.exec(
+            select(TeamTaskEvent).where(TeamTaskEvent.task_id == task_id)
+        ).all()
+    ]
+
+
+def test_stage_confirmation_holds_member_output_until_user_confirms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_gates(db, team, stage_confirmation=True)
+        run, task = _seed_team_run_task(db, team)
+        wake = enqueue_wake_event(
+            db,
+            team=team,
+            target_agent_id="agent_worker",
+            trigger_type="task_assigned",
+            payload={"task_id": task.id, "team_run_id": run.id},
+        )
+        db.commit()
+        started = _stub_start_wakeup(monkeypatch)
+        monkeypatch.setattr(wakeup, "run_agent_turn", lambda *args, **kwargs: "登录接口已实现")
+        monkeypatch.setattr(wakeup, "_team_harness_outcome", lambda *args, **kwargs: "completed")
+
+        assert claim_wake_event(db, wake.id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, wake.id))
+
+        # 阶段关:成员完成后停在 awaiting_confirmation,不汇总
+        db.refresh(task)
+        db.refresh(run)
+        assert task.status == "awaiting_confirmation"
+        assert run.status == "running"
+        assert "task_awaiting_confirmation" in _task_event_types(db, task.id)
+        assert _wakes(db, "team_synthesis") == []
+        assert started == []
+
+        request = TeamStageConfirmRequest(tenant_id="tenant_demo", comment="接口符合预期")
+        with pytest.raises(HTTPException) as exc_info:
+            teams_api.confirm_task_stage_endpoint(team.id, task.id, request, db, _member_user())
+        assert exc_info.value.status_code == 403
+
+        confirmed = teams_api.confirm_task_stage_endpoint(
+            team.id, task.id, request, db, _admin_user()
+        )
+        assert confirmed.status == "done"
+        db.refresh(task)
+        db.refresh(run)
+        assert task.review_json["stage_comment"] == "接口符合预期"
+        assert task.review_json["stage_confirmed_by_user_id"] == "user_admin"
+        assert "stage_confirmed" in _task_event_types(db, task.id)
+        assert run.status == "synthesizing"
+        synthesis_wakes = _wakes(db, "team_synthesis")
+        assert len(synthesis_wakes) == 1
+        assert started == [synthesis_wakes[0].id]
+
+        with pytest.raises(HTTPException) as exc_info:
+            teams_api.confirm_task_stage_endpoint(team.id, task.id, request, db, _admin_user())
+        assert exc_info.value.status_code == 409
+        assert len(_wakes(db, "team_synthesis")) == 1
+
+
+def test_stage_confirmation_applies_after_tl_approval(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_team_run_review(db, team, stage_confirmation=True)
+        run, task = _seed_team_run_task(db, team, status="review")
+        task.report_json = {"summary": "报告", "full_reply": "报告全文"}
+        db.add(task)
+        wake = enqueue_wake_event(
+            db, team=team, target_agent_id="agent_tl",
+            trigger_type="task_report", payload={"task_id": task.id},
+        )
+        db.commit()
+        started = _stub_start_wakeup(monkeypatch)
+        approve = '```json\n{"team_review": {"verdict": "approve", "comment": "符合要求"}}\n```'
+        monkeypatch.setattr(wakeup, "run_agent_turn", lambda *args, **kwargs: approve)
+
+        assert claim_wake_event(db, wake.id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, wake.id))
+
+        # TL 验收通过也只到 awaiting_confirmation,等人确认
+        db.refresh(task)
+        db.refresh(run)
+        assert task.status == "awaiting_confirmation"
+        assert task.review_json["verdict"] == "approve"
+        assert run.status == "running"
+        assert _wakes(db, "team_synthesis") == []
+        assert started == []
+
+
+def test_stage_rework_returns_task_to_member_with_feedback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_gates(db, team, stage_confirmation=True)
+        run, task = _seed_team_run_task(db, team, status="awaiting_confirmation")
+        task.review_json = {"verdict": "approve", "input_provided_at": "2026-12-15T00:00:00"}
+        db.add(task)
+        db.commit()
+        started = _stub_start_wakeup(monkeypatch)
+        admin = _admin_user()
+
+        with pytest.raises(HTTPException) as exc_info:
+            teams_api.request_stage_rework_endpoint(
+                team.id, task.id, TeamStageReworkRequest(tenant_id="tenant_demo", comment="  "),
+                db, admin,
+            )
+        assert exc_info.value.status_code == 400
+
+        request = TeamStageReworkRequest(tenant_id="tenant_demo", comment="补充失败场景单测")
+        reworked = teams_api.request_stage_rework_endpoint(team.id, task.id, request, db, admin)
+        assert reworked.status == "rework"
+        db.refresh(task)
+        db.refresh(run)
+        assert task.review_json["verdict"] == "rework"
+        assert task.review_json["comment"] == "补充失败场景单测"
+        assert "input_provided_at" not in task.review_json
+        assert run.status == "running"
+        rework_wakes = _wakes(db, "task_rework")
+        assert len(rework_wakes) == 1
+        assert rework_wakes[0].target_agent_id == "agent_worker"
+        assert started == [rework_wakes[0].id]
+
+        with pytest.raises(HTTPException) as exc_info:
+            teams_api.request_stage_rework_endpoint(team.id, task.id, request, db, admin)
+        assert exc_info.value.status_code == 409
+        assert len(_wakes(db, "task_rework")) == 1
+
+
+def test_cancel_pending_task_fails_queued_wakes_and_blocks_dependents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_gates(db, team, stage_confirmation=True)
+        run, task = _seed_team_run_task(db, team)
+        dependent = TeamTask(
+            team_id=team.id,
+            tenant_id=team.tenant_id,
+            team_run_id=run.id,
+            title="后续集成",
+            status="blocked",
+            created_by_user_id="user_admin",
+            created_by_tl=True,
+            assignee_agent_id="agent_worker",
+            depends_on_task_ids_json=[task.id],
+            activation_condition_json={"type": "all_succeeded"},
+        )
+        db.add(dependent)
+        wake = enqueue_wake_event(
+            db,
+            team=team,
+            target_agent_id="agent_worker",
+            trigger_type="task_assigned",
+            payload={"task_id": task.id, "team_run_id": run.id},
+        )
+        db.commit()
+        _stub_start_wakeup(monkeypatch)
+        admin = _admin_user()
+
+        cancelled = teams_api.cancel_team_task_endpoint(
+            team.id,
+            task.id,
+            TeamTaskCancelRequest(tenant_id="tenant_demo", reason="需求撤回"),
+            db,
+            admin,
+        )
+        assert cancelled.status == "cancelled"
+        assert "task_cancelled" in _task_event_types(db, task.id)
+        db.refresh(wake)
+        assert wake.status == "failed"
+        assert wake.error == "cancelled"
+
+        # cancelled 对 all_succeeded 依赖不是成功:下游升级为依赖失败
+        db.refresh(dependent)
+        assert dependent.status == "escalated"
+        assert "task_dependency_failed" in _task_event_types(db, dependent.id)
+        db.refresh(run)
+        assert run.status == "synthesizing"
+
+        with pytest.raises(HTTPException) as exc_info:
+            teams_api.cancel_team_task_endpoint(
+                team.id, task.id, TeamTaskCancelRequest(tenant_id="tenant_demo"), db, admin
+            )
+        assert exc_info.value.status_code == 409
+
+
+def test_cancel_rejects_in_progress_task() -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        task = _make_task(db, team, status="in_progress")
+        with pytest.raises(HTTPException) as exc_info:
+            teams_api.cancel_team_task_endpoint(
+                team.id,
+                task.id,
+                TeamTaskCancelRequest(tenant_id="tenant_demo"),
+                db,
+                _admin_user(),
+            )
+        assert exc_info.value.status_code == 409
+        db.refresh(task)
+        assert task.status == "in_progress"
+
+
+def test_create_task_with_dependencies_waits_for_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        started = _stub_start_wakeup(monkeypatch)
+        source = _make_task(db, team, status="done")
+        admin = _admin_user()
+
+        response = teams_api.create_team_task_endpoint(
+            team.id,
+            TeamTaskCreateRequest(
+                tenant_id="tenant_demo",
+                title="集成验证",
+                assignee_agent_id="agent_worker",
+                depends_on_task_ids=[source.id],
+            ),
+            db,
+            admin,
+        )
+        # 前置已 done:创建后立即激活为 pending 并派发
+        assert response.status == "pending"
+        assert response.depends_on_task_ids == [source.id]
+        wakes = _wakes(db, "task_assigned")
+        assert len(wakes) == 1
+        assert wakes[0].payload_json["task_id"] == response.id
+        assert started == [wakes[0].id]
+
+        pending_source = _make_task(db, team, status="pending")
+        waiting = teams_api.create_team_task_endpoint(
+            team.id,
+            TeamTaskCreateRequest(
+                tenant_id="tenant_demo",
+                title="再做一轮",
+                assignee_agent_id="agent_worker",
+                depends_on_task_ids=[pending_source.id],
+            ),
+            db,
+            admin,
+        )
+        assert waiting.status == "blocked"
+        assert len(_wakes(db, "task_assigned")) == 1
+
+        with pytest.raises(HTTPException) as exc_info:
+            teams_api.create_team_task_endpoint(
+                team.id,
+                TeamTaskCreateRequest(
+                    tenant_id="tenant_demo",
+                    title="坏依赖",
+                    depends_on_task_ids=["team_task_missing"],
+                ),
+                db,
+                admin,
+            )
+        assert exc_info.value.status_code == 404
+
+
+def test_planner_context_includes_draft_only_for_matching_tl_session() -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        add_member(db, team, agent_id="agent_worker2")
+        _enable_gates(db, team, plan_approval=True)
+        session = _gate_tl_session(db, team)
+        other = ChatSession(
+            id="session-gate-other",
+            tenant_id=team.tenant_id,
+            user_id="user_admin",
+            agent_id="agent_tl",
+            team_id=team.id,
+        )
+        db.add(other)
+        db.commit()
+        _publish_gate_plan(db, team, session, "turn-context")
+
+        assert wakeup.build_team_planner_context(
+            db, team, tl_session_id=session.id
+        ).draft_plan is not None
+        assert wakeup.build_team_planner_context(
+            db, team, tl_session_id=other.id
+        ).draft_plan is None
+        _enable_gates(db, team, plan_approval=False)
+        assert wakeup.build_team_planner_context(
+            db, team, tl_session_id=session.id
+        ).draft_plan is None
+
+
+def test_tl_chat_stage_rework_block_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _run, task = _seed_team_run_task(db, team, status="awaiting_confirmation")
+        task.report_json = {"full_reply": "登录接口已实现，但缺少失败场景说明"}
+        db.add(task)
+        db.commit()
+        session = db.get(ChatSession, "session-review-tl")
+        assert session is not None
+        started = _stub_start_wakeup(monkeypatch)
+        reply = (
+            "我看了产出，确实需要补充失败场景。\n"
+            "```json\n"
+            '{"team_stage_rework": {"task_id": "' + task.id + '", '
+            '"comment": "补充登录失败与锁定场景"}}\n'
+            "```"
+        )
+
+        affected = wakeup.process_tl_reply(
+            db,
+            team=team,
+            session=session,
+            user=_admin_user(),
+            user_message="这个结果还不行，让他补一下失败场景",
+            reply=reply,
+            client_turn_id="teamturn-stage-1",
+        )
+        assert [item.id for item in affected] == [task.id]
+        db.refresh(task)
+        assert task.status == "rework"
+        assert task.review_json["comment"] == "补充登录失败与锁定场景"
+        assert task.review_json["rework_requested_turn_id"] == "teamturn-stage-1"
+        assert len(_wakes(db, "task_rework")) == 1
+        assert len(started) == 1
+
+        # 同一 TL turn 重复后处理(流式/重试)不得二次退回
+        again = wakeup.process_tl_reply(
+            db,
+            team=team,
+            session=session,
+            user=_admin_user(),
+            user_message="这个结果还不行，让他补一下失败场景",
+            reply=reply,
+            client_turn_id="teamturn-stage-1",
+        )
+        assert again == []
+        assert len(_wakes(db, "task_rework")) == 1
+        assert len(started) == 1
+
+        context = wakeup.build_tl_chat_context(db, team, "继续讨论")
+        assert f"task_id={task.id} 标题=实现登录接口 状态=rework" in context
+
+
+def test_tl_chat_context_includes_stage_output_and_draft_details() -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_gates(db, team, plan_approval=True)
+        _run, task = _seed_team_run_task(db, team, status="awaiting_confirmation")
+        task.report_json = {"full_reply": "登录接口已实现，包含限流处理。"}
+        db.add(task)
+        db.commit()
+        session = db.get(ChatSession, "session-review-tl")
+        assert session is not None
+
+        context = wakeup.build_tl_chat_context(
+            db, team, "这一版怎么样", tl_session_id=session.id
+        )
+        assert task.id in context
+        assert "登录接口已实现，包含限流处理。" in context
+        assert "team_stage_rework" in context
+        assert "不得替用户确认" in context
+
+        draft_session = _gate_tl_session(db, team)
+        result = _publish_gate_plan(db, team, draft_session, "turn-context-details")
+        assert result is not None
+        draft_context = wakeup.build_tl_chat_context(
+            db, team, "拆分需要调整", tl_session_id=draft_session.id
+        )
+        assert f"run_id={result.run_id}" in draft_context
+        assert "尚未确认、未派发" in draft_context
+        assert "收集制度资料" in draft_context
+
+
+def test_plan_approval_blocks_legacy_team_tasks_json_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        _enable_gates(db, team, plan_approval=True)
+        session = _gate_tl_session(db, team)
+        started = _stub_start_wakeup(monkeypatch)
+        reply = (
+            "```json\n"
+            '{"team_tasks": [{"title": "绕过关口的任务", "assignee_agent_id": "agent_worker"}]}\n'
+            "```"
+        )
+
+        created = wakeup.process_tl_reply(
+            db,
+            team=team,
+            session=session,
+            user=_admin_user(),
+            user_message="开始做",
+            reply=reply,
+            client_turn_id=None,
+        )
+
+        assert created == []
+        assert db.exec(select(TeamTask)).all() == []
+        assert db.exec(select(TeamWakeEvent)).all() == []
+        assert started == []
+
+
+def test_cancelling_every_draft_task_closes_the_plan_run() -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        add_member(db, team, agent_id="agent_worker2")
+        _enable_gates(db, team, plan_approval=True)
+        session = _gate_tl_session(db, team)
+        result = _publish_gate_plan(db, team, session, "turn-cancel-draft")
+        assert result is not None
+        run = db.get(TeamRun, result.run_id)
+        assert run is not None
+        admin = _admin_user()
+        first, second = _run_tasks(db, run.id)
+
+        teams_api.cancel_team_task_endpoint(
+            team.id,
+            first.id,
+            TeamTaskCancelRequest(tenant_id="tenant_demo", reason="这一项不需要"),
+            db,
+            admin,
+        )
+        db.refresh(run)
+        assert run.status == "awaiting_approval"
+
+        teams_api.cancel_team_task_endpoint(
+            team.id,
+            second.id,
+            TeamTaskCancelRequest(tenant_id="tenant_demo"),
+            db,
+            admin,
+        )
+        db.refresh(run)
+        assert run.status == "cancelled"
+        assert wakeup.build_team_planner_context(
+            db, team, tl_session_id=session.id
+        ).draft_plan is None
+
+        with pytest.raises(HTTPException) as exc_info:
+            teams_api.confirm_team_plan_endpoint(
+                team.id, run.id, TeamPlanConfirmRequest(tenant_id="tenant_demo"), db, admin
+            )
+        assert exc_info.value.status_code == 409
+
+
+def test_synthesis_message_states_cancelled_tasks_have_no_output() -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        run, done_task = _seed_team_run_task(db, team, status="done")
+        done_task.report_json = {"full_reply": "登录接口已实现"}
+        cancelled = TeamTask(
+            team_id=team.id,
+            tenant_id=team.tenant_id,
+            team_run_id=run.id,
+            title="导出报表",
+            status="cancelled",
+            created_by_user_id="user_admin",
+            created_by_tl=True,
+            assignee_agent_id="agent_worker",
+            review_json={"cancel_reason": "需求已撤回"},
+        )
+        db.add(done_task)
+        db.add(cancelled)
+        db.commit()
+
+        message = wakeup.build_team_synthesis_message(db, team, run, [done_task, cancelled])
+
+        assert "导出报表" in message
+        assert "该任务已被用户取消,没有产出" in message
+        assert "取消原因:需求已撤回" in message
+
+
+# ---------- 代码改动(Codex worktree 的 git 结果)进入验收上下文 ----------
+
+
+def _git_result(**extra: object) -> dict:
+    return {
+        "branch": "staffdeck/sess-1",
+        "base": "HEAD",
+        "commit": "abcdef1234567890",
+        "committed": True,
+        "files": ["app.py"],
+        "diff_stat": " app.py | 1 +",
+        "diff": "+print('v2')\n",
+        **extra,
+    }
+
+
+def _a2a_run(session_id: str, git: dict | None, *, direction: str = "client", age: int = 0):
+    from app.db.models import A2ATaskRun
+
+    stamp = utc_now() - timedelta(minutes=age)
+    return A2ATaskRun(
+        direction=direction,
+        tenant_id="tenant_demo",
+        session_id=session_id,
+        endpoint_url="http://codex.local/api/a2a/codex",
+        status="completed",
+        result_json={"metadata": {"staffdeck_git": git}} if git else {"text": "ok"},
+        created_at=stamp,
+        updated_at=stamp,
+    )
+
+
+def test_latest_session_git_changes_uses_newest_client_run() -> None:
+    from app.teams.service import latest_session_git_changes
+
+    with _test_session() as db:
+        db.add(_a2a_run("sess-1", _git_result(commit="old"), age=10))
+        db.add(_a2a_run("sess-1", _git_result(commit="new"), age=1))
+        db.add(_a2a_run("sess-1", None, age=0))  # 最近一次没带 git 的调用不覆盖
+        db.add(_a2a_run("sess-1", _git_result(commit="server"), direction="server", age=0))
+        db.add(_a2a_run("sess-2", _git_result(commit="other"), age=0))
+        db.commit()
+
+        assert latest_session_git_changes(db, "sess-1")["commit"] == "new"
+        assert latest_session_git_changes(db, "missing") == {}
+        assert latest_session_git_changes(db, None) == {}
+
+
+def test_tl_review_and_open_tasks_include_git_changes() -> None:
+    from app.teams.service import git_changes_lines, open_tasks_summary
+
+    with _test_session() as db:
+        team = _seed_team(db)
+        task = _make_task(db, team, status="review")
+        task.report_json = {"summary": "做完了", "full_reply": "做完了", "git": _git_result()}
+        db.add(task)
+        db.commit()
+
+        message = wakeup.build_tl_review_message(db, team, task)
+        assert "代码改动(相对基线 HEAD):分支 staffdeck/sess-1 提交 abcdef123456 1 个文件" in message
+        assert "改动文件:app.py" in message
+        assert "+print('v2')" in message
+
+        summary = "\n".join(open_tasks_summary(db, team))
+        assert "代码改动=分支 staffdeck/sess-1 提交 abcdef123456 1 个文件" in summary
+
+    assert git_changes_lines({}) == []
+    clipped = git_changes_lines(_git_result(diff="x" * 50), diff_limit=10)
+    assert "x" * 10 in clipped and "x" * 11 not in "\n".join(clipped)
+    assert clipped[-1] == "(diff 已截断,完整改动以分支为准。)"
+    failed = git_changes_lines({"branch": "staffdeck/b", "error": "boom"})
+    assert "提交失败:boom" in failed[0]
+
+
+def _workspace_artifact(path: str) -> dict:
+    return {"type": "workspace_file", "path": path, "operation": "workspace_discovery"}
+
+
+def test_tl_review_states_non_git_member_mode() -> None:
+    from app.db.models import AgentResourceBinding, Tool
+
+    no_git_note = "不在 git 模式下工作"
+    with _test_session() as db:
+        team = _seed_team(db)
+        task = _make_task(db, team, status="review")
+        task.report_json = {
+            "summary": "设计文档写好了",
+            "full_reply": "设计文档写好了",
+            "metadata": {
+                "harness_artifacts": [
+                    _workspace_artifact("docs/design.md"),
+                    _workspace_artifact("docs/design.md"),  # 多次返工产生的同路径只列一次
+                    {"type": "citation", "path": "ignored.md"},
+                    _workspace_artifact("docs/notes.md"),
+                ]
+            },
+        }
+        db.add(task)
+        db.commit()
+
+        # 成员没接 A2A 工具:写明非 git 模式,列出工作区文件,不要求分支和提交
+        message = wakeup.build_tl_review_message(db, team, task)
+        assert no_git_note in message
+        assert "不要以缺少分支或提交为由要求返工" in message
+        assert "成员工作区产出文件:docs/design.md、docs/notes.md" in message
+        assert "ignored.md" not in message
+
+        # 绑定的 A2A 工具已停用,仍按非 git 模式处理
+        tool = Tool(
+            tenant_id="tenant_demo",
+            name="codex_cli",
+            tool_type="a2a",
+            method="POST",
+            url="http://codex.local/api/a2a/codex",
+            enabled=False,
+        )
+        db.add(tool)
+        db.commit()
+        db.refresh(tool)
+        binding = AgentResourceBinding(
+            tenant_id="tenant_demo",
+            agent_id="agent_worker",
+            resource_type="tool",
+            resource_id=tool.id,
+        )
+        db.add(binding)
+        db.commit()
+        assert no_git_note in wakeup.build_tl_review_message(db, team, task)
+
+        # 启用后成员处于 git 模式:即使这次没有 git 结果也不加非 git 说明
+        tool.enabled = True
+        db.add(tool)
+        db.commit()
+        message = wakeup.build_tl_review_message(db, team, task)
+        assert no_git_note not in message
+        assert "成员工作区产出文件" not in message
+
+        # 绑定已删除则回到非 git 模式
+        binding.status = "deleted"
+        db.add(binding)
+        db.commit()
+        assert no_git_note in wakeup.build_tl_review_message(db, team, task)
+
+        # 报告带 git 结果时以 git 结果为准,不加非 git 说明
+        task.report_json = {**task.report_json, "git": _git_result()}
+        db.add(task)
+        db.commit()
+        message = wakeup.build_tl_review_message(db, team, task)
+        assert no_git_note not in message
+        assert "分支 staffdeck/sess-1" in message
+
+    assert wakeup.review_workspace_files({}) == []
+    assert wakeup.review_workspace_files({"metadata": {"harness_artifacts": "bad"}}) == []
+    many = {"metadata": {"harness_artifacts": [_workspace_artifact(f"f{i}.md") for i in range(30)]}}
+    assert len(wakeup.review_workspace_files(many)) == wakeup.REVIEW_WORKSPACE_FILES_LIMIT
+
+
+def test_member_report_carries_session_git_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _test_session() as db:
+        team = _seed_team(db)
+        task = _make_task(db, team)
+        wake = enqueue_wake_event(
+            db, team=team, target_agent_id="agent_worker",
+            trigger_type="task_assigned", payload={"task_id": task.id},
+        )
+        db.commit()
+        _stub_start_wakeup(monkeypatch)
+
+        def fake_turn(turn_db, *args, **kwargs):
+            # 成员回复不转述代码改动;git 结果只在本会话的 A2A 调用记录里
+            turn_db.add(_a2a_run(kwargs["session_id"], _git_result()))
+            turn_db.commit()
+            return "已完成"
+
+        monkeypatch.setattr(wakeup, "run_agent_turn", fake_turn)
+        monkeypatch.setattr(wakeup, "_team_harness_outcome", lambda *args, **kwargs: "completed")
+        assert claim_wake_event(db, wake.id) is True
+        execute_wake_event(db, db.get(TeamWakeEvent, wake.id))
+
+        db.refresh(task)
+        assert task.report_json["full_reply"] == "已完成"
+        assert task.report_json["git"]["branch"] == "staffdeck/sess-1"
+        assert task.report_json["git"]["commit"] == "abcdef1234567890"

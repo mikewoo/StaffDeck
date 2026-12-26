@@ -37,7 +37,17 @@ class Settings(BaseSettings):
     codex_a2a_command: str = "codex"
     codex_a2a_workspace_root: str = ""
     codex_a2a_timeout_seconds: float = 1800.0
+    # Codex turns that fail with a provider rate limit (HTTP 429) resume the same
+    # session after an exponential backoff instead of failing the A2A task.
+    codex_a2a_rate_limit_retries: int = 3
+    codex_a2a_rate_limit_backoff_seconds: float = 30.0
+    codex_a2a_rate_limit_backoff_max_seconds: float = 300.0
     codex_a2a_token: str = ""
+    # Opt-in: when set, every Codex A2A task runs in its own git worktree on a
+    # dedicated branch of this repository and the adapter commits the result.
+    codex_a2a_git_repo: str = ""
+    codex_a2a_git_base: str = ""
+    codex_a2a_git_branch_prefix: str = "staffdeck/"
     tool_base_url: str = "http://localhost:5173"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     general_skill_runtime_python: str = ""

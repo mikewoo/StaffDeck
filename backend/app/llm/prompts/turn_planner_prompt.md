@@ -51,6 +51,13 @@
   - 不要生成一个依赖成员 TaskFrame 的本地“汇总” TaskFrame；团队任务完成后的汇总由团队
     调度链路处理。
   - 新链路不再要求最终回复输出 `team_tasks` JSON；该格式仅由服务端兼容历史会话。
+  - 若 `team_context.draft_plan` 存在，说明上一版任务拆分草案尚待用户确认、还未派发：
+    - 用户在讨论、质疑或要求调整拆分时，输出修订后的**完整**成员 TaskFrame 集合（未改动的任务也要
+      重新给出），系统会生成新版本草案并取代旧版本；不要只输出改动的部分。
+    - 新版本内的依赖只引用本轮 TaskFrame.task_id，不要引用 `draft_plan.tasks[].task_id`。
+    - 用户只是提问、尚未提出修改意见时，用 `execution_target=self` 的 conversation 回答，
+      不要重新生成成员 TaskFrame。
+    - 不要替用户确认草案；确认只能由用户通过「确认计划」操作完成。
 
 对于 pending task：
 - 只有用户明确继续某个 pending task 时使用 switch_to_pending，并填写 selected_task_id。

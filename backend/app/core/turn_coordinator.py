@@ -8,7 +8,9 @@ from staffdeck_harness.sop.results import (
 
 import hashlib
 import json
+import logging
 import time
+from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
@@ -36,7 +38,7 @@ from app.core.harness_session_lock import (
     acquire_harness_session,
     release_harness_session,
 )
-from app.core.harness_turn_store import HarnessTurnStore
+from app.core.harness_turn_store import HarnessTurnConflict, HarnessTurnStore
 from app.core.slash_commands import (
     SlashCommandError,
     SlashCommandSelection,
@@ -78,6 +80,60 @@ from app.session.session_schema import (
 )
 from app.skills.nesting import discoverable_sops, expand_visible_sops
 from staffdeck_harness.public_output import assistant_output, execution_failure
+
+logger = logging.getLogger(__name__)
+
+# Session, turn and TaskFrame leases last 900 s. A single engine step can block
+# far longer than that (for example an A2A Codex call), so the execution renews
+# them from the engine thread's cancellation poll well inside the lease window.
+EXECUTION_LEASE_HEARTBEAT_SECONDS = 60.0
+
+
+class _ExecutionLeaseHeartbeat:
+    """Cancellation check that also keeps the execution's leases alive.
+
+    The Harness engine polls ``is_cancelled`` on the coordinator's own thread
+    (about every 0.25 s) while a step runs, including while it waits on a tool.
+    Renewing here reuses the coordinator's DB session safely without a second
+    thread. Once another worker has fenced the leases, the check keeps
+    returning True so the engine stops and no further tools are called.
+    """
+
+    def __init__(
+        self,
+        renew: Callable[[], None],
+        is_cancelled: Callable[[], bool],
+        *,
+        interval_seconds: float = EXECUTION_LEASE_HEARTBEAT_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._renew = renew
+        self._is_cancelled = is_cancelled
+        self._interval_seconds = interval_seconds
+        self._clock = clock
+        self._last_renewed = clock()
+        self.fenced: HarnessExecutionFenced | None = None
+
+    def __call__(self) -> bool:
+        if self.fenced is not None:
+            return True
+        now = self._clock()
+        if now - self._last_renewed >= self._interval_seconds:
+            self._last_renewed = now
+            try:
+                self._renew()
+            except HarnessExecutionFenced as exc:
+                self.fenced = exc
+                logger.warning("Harness 执行租约已被接管，停止执行: %s", exc)
+                return True
+            except Exception:
+                # A transient DB error (for example SQLite busy) retries next interval.
+                logger.exception("Harness 执行租约续期失败，将在下个周期重试")
+        return self._is_cancelled()
+
+    def raise_if_fenced(self) -> None:
+        if self.fenced is not None:
+            raise HarnessExecutionFenced(str(self.fenced)) from self.fenced
 
 
 def _turn_skill_projection(
@@ -495,7 +551,9 @@ class TurnCoordinator:
         if request.interaction_mode == "team_tl" and session.team_id:
             team = self.db.get(Team, session.team_id)
             if team is not None and team_context is None:
-                team_context = self._team_provider().planner_context(self.db, team)
+                team_context = self._team_provider().planner_context(
+                    self.db, team, tl_session_id=session.id
+                )
         if self.slash_command:
             if self.slash_command.kind in {"skill", "tool"}:
                 direct_manifest = self.manifests.build(
@@ -833,7 +891,13 @@ class TurnCoordinator:
         reply = _single_task_reply(execution_results)
         if team_publish_result is not None and not execution_results:
             task_count = len(team_publish_result.task_ids)
-            reply = f"已完成 {task_count} 个团队任务的拆分与派发。"
+            if getattr(team_publish_result, "draft", False):
+                reply = (
+                    f"已拟定 {task_count} 个团队任务的拆分草案,尚未派发。"
+                    "你可以直接告诉我哪里需要调整;确认无误后请点击「确认计划」。"
+                )
+            else:
+                reply = f"已完成 {task_count} 个团队任务的拆分与派发。"
         is_handoff = any(result.status == "handoff" for result in execution_results)
         # Stream as we generate unless a supervision hook may refuse/rewrite the final text; in
         # that case buffer, supervise, then emit — never stream text that may be withdrawn.
@@ -909,12 +973,28 @@ class TurnCoordinator:
         if team_publish_result is not None:
             assistant_metadata["team_run_id"] = team_publish_result.run_id
             assistant_metadata["team_task_ids"] = list(team_publish_result.task_ids)
-            assistant_metadata["team_progress"] = {
-                "phase": "collecting",
-                "completed_tasks": 0,
-                "total_tasks": len(team_publish_result.task_ids),
-                "status_text": "正在等待成员回复",
-            }
+            if getattr(team_publish_result, "draft", False):
+                # 草案待确认:不展示收集进度,前端据此显示「确认计划」操作
+                assistant_metadata["team_plan_draft"] = {
+                    "run_id": team_publish_result.run_id,
+                    "task_ids": list(team_publish_result.task_ids),
+                    "superseded_run_ids": list(
+                        getattr(team_publish_result, "superseded_run_ids", ()) or ()
+                    ),
+                }
+                assistant_metadata["team_progress"] = {
+                    "phase": "awaiting_approval",
+                    "completed_tasks": 0,
+                    "total_tasks": len(team_publish_result.task_ids),
+                    "status_text": "任务拆分草案待确认",
+                }
+            else:
+                assistant_metadata["team_progress"] = {
+                    "phase": "collecting",
+                    "completed_tasks": 0,
+                    "total_tasks": len(team_publish_result.task_ids),
+                    "status_text": "正在等待成员回复",
+                }
         if request.client_turn_id:
             assistant_metadata["client_turn_id"] = request.client_turn_id
         if request.message_visibility != "visible":
@@ -999,9 +1079,13 @@ class TurnCoordinator:
                 lease_owner=lease_owner,
                 attempt_no=attempt_no,
             )
-        except (HarnessSessionLeaseLost, TaskFrameClaimConflict) as exc:
+            self.db.commit()
+        except (HarnessSessionLeaseLost, HarnessTurnConflict, TaskFrameClaimConflict) as exc:
+            self.db.rollback()
             raise HarnessExecutionFenced(str(exc)) from exc
-        self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
     def _run_frame(
         self,
@@ -1162,18 +1246,29 @@ class TurnCoordinator:
                 # running TaskFrame instead of revealing it only at the end.
                 self.db.commit()
 
-            result = self.task_agent.run(
-                requirement,
-                model_config,
-                None,  # capability dispatch belongs to the runtime's existing CapabilityHost
-                max_actions=remaining_actions,
-                trace_sink=trace,
-                is_cancelled=lambda: self._is_cancelled(request, session),
-                image_payloads=image_payloads,
-                step_deadline_monotonic=step_deadline_monotonic,
-                step_timeout_seconds=step_timeout_seconds,
-                checkpoint=loop_checkpoint,
+            heartbeat = _ExecutionLeaseHeartbeat(
+                lambda: self._renew_execution_leases(row),
+                lambda: self._is_cancelled(request, session),
             )
+            try:
+                result = self.task_agent.run(
+                    requirement,
+                    model_config,
+                    None,  # capability dispatch belongs to the runtime's existing CapabilityHost
+                    max_actions=remaining_actions,
+                    trace_sink=trace,
+                    is_cancelled=heartbeat,
+                    image_payloads=image_payloads,
+                    step_deadline_monotonic=step_deadline_monotonic,
+                    step_timeout_seconds=step_timeout_seconds,
+                    checkpoint=loop_checkpoint,
+                )
+            except HarnessExecutionCancelled:
+                # A lost lease surfaces from the engine as a cancellation; it
+                # must not be finished as a user cancel by this stale worker.
+                heartbeat.raise_if_fenced()
+                raise
+            heartbeat.raise_if_fenced()
             from app.core.execution_failure import HANDOFF_CODE, NOT_SENT_CODE
 
             if (result.error or {}).get("code") in {HANDOFF_CODE, NOT_SENT_CODE}:
@@ -1397,6 +1492,41 @@ class TurnCoordinator:
         """Fail the attempt and requeue its frame after an unexpected crash."""
 
         self.db.rollback()
+        # A fenced attempt's lease has already expired, so its run and frame can
+        # no longer be finished here; recovery owns them. Each fenced write rolls
+        # back on conflict, and the turn must still reach its error boundary.
+        try:
+            self._fail_active_run(code, message)
+            self.db.commit()
+        except TaskFrameClaimConflict:
+            self.db.rollback()
+            logger.warning("Harness run 租约已失效，交由恢复流程结束")
+        try:
+            self._requeue_active_frame(code, message)
+            self.db.commit()
+        except TaskFrameClaimConflict:
+            self.db.rollback()
+            logger.warning("Harness TaskFrame 租约已失效，交由恢复流程重新排队")
+        turn_store = getattr(self, "turn_store", None)
+        if turn_store is not None:
+            try:
+                turn_store.finish_with_error(
+                    getattr(self, "turn_record", None),
+                    status="failed",
+                    code=code,
+                    message=message,
+                )
+            except HarnessTurnConflict:
+                # Recovery already terminalized this receipt after the lease
+                # expired; keep its outcome instead of escaping the turn.
+                logger.warning("Harness turn receipt 已由恢复流程结束，保留其结果")
+        self.active_run_id = None
+        self.active_frame_id = None
+        self.active_frame_lease_owner = None
+        self.active_frame_attempt_no = None
+
+    def _fail_active_run(self, code: str, message: str) -> None:
+        result = {"status": "failed", "error": {"code": code, "message": message}}
         source_turn_id = str(self.current_source_turn_id or "").strip()
         if (
             self.session is not None
@@ -1408,10 +1538,7 @@ class TurnCoordinator:
                 self.session.id,
                 source_turn_id,
                 status="failed",
-                result={
-                    "status": "failed",
-                    "error": {"code": code, "message": message},
-                },
+                result=result,
                 lease_owner=self.active_frame_lease_owner,
                 attempt_no=self.active_frame_attempt_no,
             )
@@ -1422,50 +1549,38 @@ class TurnCoordinator:
                     run,
                     status="failed",
                     action_count=run.action_count,
-                    result={
-                        "status": "failed",
-                        "error": {"code": code, "message": message},
-                    },
+                    result=result,
                 )
-        if self.active_frame_id:
-            row = self.db.get(HarnessTaskFrameRecord, self.active_frame_id)
-            if (
-                row is not None
-                and row.status == "running"
-                and row.lease_owner == self.active_frame_lease_owner
-                and row.attempt_no == self.active_frame_attempt_no
-            ):
-                self.store.finish_frame(
-                    row,
-                    status="queued",
-                    step_id=row.step_id,
-                    slots=dict(row.slots_json or {}),
-                    result={
-                        "task_frame_id": row.task_id,
-                        "status": "failed",
-                        "error": {"code": code, "message": message},
-                        "task_summary": "执行中断，任务已重新排队。",
-                    },
-                )
-                self.store.finish_agent_loop_for_frame(
-                    row,
-                    result_status="action_budget",
-                    checkpoint=self.store.agent_loop_checkpoint(row),
-                    last_run_id=self.active_run_id,
-                )
-        self.db.commit()
-        turn_store = getattr(self, "turn_store", None)
-        if turn_store is not None:
-            turn_store.finish_with_error(
-                getattr(self, "turn_record", None),
-                status="failed",
-                code=code,
-                message=message,
-            )
-        self.active_run_id = None
-        self.active_frame_id = None
-        self.active_frame_lease_owner = None
-        self.active_frame_attempt_no = None
+
+    def _requeue_active_frame(self, code: str, message: str) -> None:
+        if not self.active_frame_id:
+            return
+        row = self.db.get(HarnessTaskFrameRecord, self.active_frame_id)
+        if (
+            row is None
+            or row.status != "running"
+            or row.lease_owner != self.active_frame_lease_owner
+            or row.attempt_no != self.active_frame_attempt_no
+        ):
+            return
+        self.store.finish_frame(
+            row,
+            status="queued",
+            step_id=row.step_id,
+            slots=dict(row.slots_json or {}),
+            result={
+                "task_frame_id": row.task_id,
+                "status": "failed",
+                "error": {"code": code, "message": message},
+                "task_summary": "执行中断，任务已重新排队。",
+            },
+        )
+        self.store.finish_agent_loop_for_frame(
+            row,
+            result_status="action_budget",
+            checkpoint=self.store.agent_loop_checkpoint(row),
+            last_run_id=self.active_run_id,
+        )
 
     def _is_cancelled(
         self,
